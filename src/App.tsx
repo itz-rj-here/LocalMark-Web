@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileArchive,
   FolderOutput,
+  Heart,
   HelpCircle,
   Keyboard,
   Maximize2,
@@ -1303,7 +1304,7 @@ export default function App() {
           activeStep === 3 ? 'pb-20' : ''
         }`}
       >
-        <div className="max-w-[1400px] w-full mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+        <div className="max-w-[1400px] w-full mx-auto px-6 sm:pr-48 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-mono">
             <span className="font-semibold text-slate-700 dark:text-slate-300">LocalMark Desktop</span>
             <span aria-hidden="true">·</span>
@@ -1317,6 +1318,17 @@ export default function App() {
               <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               <span>Privacy Policy</span>
             </button>
+            <span aria-hidden="true">·</span>
+            <a
+              href="https://www.supportkori.com/itzrjhere"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-sans font-medium text-amber-600 dark:text-amber-400 hover:underline whitespace-nowrap"
+              aria-label="Support It'z RJ on SupportKori"
+            >
+              <Heart className="w-3.5 h-3.5 shrink-0" />
+              <span>Support It&apos;z RJ</span>
+            </a>
           </div>
 
           <div className="flex items-center gap-2">

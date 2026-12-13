@@ -2,6 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](./LICENSE)
 [![Privacy: 100% Offline](https://img.shields.io/badge/Privacy-100%25%20Offline-10B981.svg)](./PRIVACY.md)
+[![Support It'z RJ](https://img.shields.io/badge/SupportKori-Support%20It'z%20RJ-FFDD00?logo=buymeacoffee&logoColor=black)](https://www.supportkori.com/itzrjhere)
 [![Built with React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white)](https://react.dev/)
 [![Built with Vite](https://img.shields.io/badge/Vite-8-646CFF?logo=vite&logoColor=white)](https://vitejs.dev/)
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new)
@@ -172,6 +173,18 @@ vercel --prod
 
 ---
 
+## 💛 Support the Creator
+
+LocalMark is completely free, open-source, and 100% offline with zero ads or paywalls. If LocalMark saves you time on bulk photo and video watermarking and you'd like to support future updates and maintenance, you can buy **Itz RJ** a coffee or leave a tip on **SupportKori**:
+
+[![Support It'z RJ on SupportKori](https://img.shields.io/badge/Support%20It'z%20RJ-SupportKori-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://www.supportkori.com/itzrjhere)
+
+👉 **[https://www.supportkori.com/itzrjhere](https://www.supportkori.com/itzrjhere)**
+
+Every contribution—whether it's a tip, starring the repository, or sharing feedback—is genuinely appreciated!
+
+---
+
 ## 📄 License
 
 Distributed under the **MIT License**. See [`LICENSE`](./LICENSE) for full details.
@@ -182,3 +195,4 @@ Distributed under the **MIT License**. See [`LICENSE`](./LICENSE) for full detai
 
 Created with ❤️ by **Itz RJ**
 - GitHub: [@itz-rj-here](https://github.com/itz-rj-here)
+- Support: [supportkori.com/itzrjhere](https://www.supportkori.com/itzrjhere)
