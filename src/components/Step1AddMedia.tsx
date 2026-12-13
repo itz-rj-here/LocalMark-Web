@@ -5,23 +5,26 @@ import {
   FolderOpen,
   ImagePlus,
   Layers,
-  Sparkles,
   Trash2,
   Upload,
   AlertTriangle,
   ArrowRight,
   Clock,
-  CheckCircle2,
-  FileWarning,
   Search,
 } from 'lucide-react';
 import {
   ALL_RESOLUTION_GROUPS,
   MediaItem,
   ResolutionGroup,
+  ResolutionTargetScope,
   WatermarkLogo,
 } from '../types/localmark';
-import { formatBytes, formatDurationMmSs } from '../utils/watermarkEngine';
+import {
+  formatBytes,
+  formatDurationMmSs,
+  getExactResolutionKey,
+  groupItemsByExactResolution,
+} from '../utils/watermarkEngine';
 
 interface Step1AddMediaProps {
   items: MediaItem[];
@@ -29,14 +32,11 @@ interface Step1AddMediaProps {
   recentInputFolders: string[];
   isLoadingFiles: boolean;
   onAddFiles: (files: File[], folderPathHint?: string) => void;
-  onLoadStudioSamplePack: () => void;
-  onGenerateHighVolumeBatch: (count: number) => void;
-  onAddCorruptedSample: () => void;
   onUploadLogo: (file: File) => void;
-  onSelectDefaultLogo: (variant: 'light' | 'badge') => void;
   onRemoveLogo: () => void;
   onRemoveItem: (id: string) => void;
   onClearAll: () => void;
+  onConfigureResolutionScope?: (scope: ResolutionTargetScope) => void;
   onNextStep: () => void;
 }
 
@@ -76,14 +76,11 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
   recentInputFolders,
   isLoadingFiles,
   onAddFiles,
-  onLoadStudioSamplePack,
-  onGenerateHighVolumeBatch,
-  onAddCorruptedSample,
   onUploadLogo,
-  onSelectDefaultLogo,
   onRemoveLogo,
   onRemoveItem,
   onClearAll,
+  onConfigureResolutionScope,
   onNextStep,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -91,40 +88,68 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
   const logoInputRef = useRef<HTMLInputElement>(null);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
-  const [selectedGroupFilter, setSelectedGroupFilter] = useState<ResolutionGroup | 'ALL'>('ALL');
+  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('ALL');
+  const [groupDisplayMode, setGroupDisplayMode] = useState<'exact' | 'category'>('exact');
   const [searchQuery, setSearchQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState(60);
 
-  // Compute group counts
-  const groupCounts = React.useMemo(() => {
-    const counts: Record<ResolutionGroup, number> = {
-      Panoramic: 0,
-      'Square 1:1': 0,
-      'Portrait 9:16': 0,
-      'Portrait 3:4 / 2:3': 0,
-      'Portrait Ultra-Tall': 0,
-      'Very Small': 0,
-      'Very Large (4K+)': 0,
-      'Landscape 16:9': 0,
-      'Landscape Standard': 0,
-      Corrupted: 0,
+  // Compute exact pixel resolution buckets across all images & videos
+  const exactResolutionBuckets = React.useMemo(
+    () => groupItemsByExactResolution(items),
+    [items]
+  );
+
+  // Compute category group counts & representative dimensions (matches screenshot layout)
+  const categoryGroupStats = React.useMemo(() => {
+    const map: Record<
+      ResolutionGroup,
+      { count: number; imageCount: number; videoCount: number; sampleDims: string }
+    > = {
+      Panoramic: { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Square 1:1': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Portrait 9:16': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Portrait 3:4 / 2:3': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Portrait Ultra-Tall': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Very Small': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Very Large (4K+)': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Landscape 16:9': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      'Landscape Standard': { count: 0, imageCount: 0, videoCount: 0, sampleDims: '' },
+      Corrupted: { count: 0, imageCount: 0, videoCount: 0, sampleDims: '0 × 0' },
     };
     for (const item of items) {
-      counts[item.group] = (counts[item.group] || 0) + 1;
+      const entry = map[item.group];
+      entry.count += 1;
+      if (item.mediaType === 'video') entry.videoCount += 1;
+      else entry.imageCount += 1;
+      if (!entry.sampleDims && item.width > 0 && item.height > 0) {
+        entry.sampleDims = `${item.width} × ${item.height}`;
+      }
     }
-    return counts;
+    return map;
   }, [items]);
+
+  const activeCategoryGroups = React.useMemo(
+    () => ALL_RESOLUTION_GROUPS.filter((g) => categoryGroupStats[g].count > 0),
+    [categoryGroupStats]
+  );
 
   const filteredItems = React.useMemo(() => {
     return items.filter((item) => {
-      if (selectedGroupFilter !== 'ALL' && item.group !== selectedGroupFilter) {
-        return false;
+      if (selectedGroupFilter !== 'ALL') {
+        if (selectedGroupFilter.startsWith('RES:')) {
+          if (item.isCorrupted || getExactResolutionKey(item.width, item.height) !== selectedGroupFilter) {
+            return false;
+          }
+        } else if (item.group !== selectedGroupFilter) {
+          return false;
+        }
       }
       if (searchQuery.trim() !== '') {
         const q = searchQuery.toLowerCase();
         return (
           item.name.toLowerCase().includes(q) ||
           item.group.toLowerCase().includes(q) ||
+          `${item.width}x${item.height}`.includes(q) ||
           (item.exif.model && item.exif.model.toLowerCase().includes(q))
         );
       }
@@ -149,7 +174,7 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
         const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
         const segments = rel.split('/');
         if (!topFolder && segments.length > 1) {
-          topFolder = `C:\\Users\\Studio\\Pictures\\${segments[0]}`;
+          topFolder = segments[0];
         }
         // Max 20 levels deep, skip hidden/system folders like .git, node_modules
         if (segments.length > 20) continue;
@@ -166,7 +191,7 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
         }
       }
 
-      onAddFiles(validFiles, topFolder || 'C:\\Users\\Studio\\Pictures\\Imported_Folder');
+      onAddFiles(validFiles, topFolder || undefined);
       e.target.value = '';
     }
   };
@@ -242,7 +267,7 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
         const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
         if (entry) {
           if (entry.isDirectory && !folderHint) {
-            folderHint = `C:\\Users\\Studio\\Pictures\\${entry.name}`;
+            folderHint = entry.name;
           }
           const filesFromEntry = await scanFileSystemEntry(entry, 0);
           gathered.push(...filesFromEntry);
@@ -315,9 +340,8 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
               ref={folderInputRef}
               type="file"
               multiple
-              // @ts-expect-error webkitdirectory is standard in Chromium/Windows desktop webviews
               webkitdirectory=""
-              directory=""
+              {...({ directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
               onChange={handleFolderChange}
               className="hidden"
             />
@@ -358,41 +382,16 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
             </div>
           </div>
 
-          {/* Studio Sample Loaders & Recent Input Folders */}
-          <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={onLoadStudioSamplePack}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>Load Studio Sample Pack (10 Media)</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onGenerateHighVolumeBatch(250)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>+250 Stress Batch</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onAddCorruptedSample}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-500/20 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <FileWarning className="w-3.5 h-3.5" />
-                <span>+Corrupted Test File</span>
-              </button>
-            </div>
+          {/* Local Privacy Status & Recent Input Folders */}
+          <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+            <span>
+              100% client-side processing — your photos and videos never leave your device.
+            </span>
 
             {recentInputFolders.length > 0 && (
-              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <div className="flex flex-wrap items-center gap-2">
                 <Clock className="w-3.5 h-3.5 shrink-0" />
-                <span className="shrink-0">Recent:</span>
+                <span className="shrink-0">Recent folder:</span>
                 <span className="font-mono break-all" title={recentInputFolders[0]}>
                   {recentInputFolders[0]}
                 </span>
@@ -462,106 +461,230 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
               className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 font-medium text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Upload className="w-3.5 h-3.5" />
-              <span>Upload Custom Logo...</span>
+              <span>{logo ? 'Replace Watermark Logo...' : 'Upload Watermark Logo...'}</span>
             </button>
 
-            <div className="flex items-center gap-2">
+            {logo && (
               <button
                 type="button"
-                onClick={() => onSelectDefaultLogo('light')}
-                className="flex-1 px-2.5 py-1.5 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
+                onClick={onRemoveLogo}
+                aria-label="Remove watermark logo"
+                className="w-full px-3 py-1.5 rounded-md text-xs font-medium border border-rose-500/30 hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 transition-colors cursor-pointer whitespace-nowrap"
               >
-                Studio Mark
+                Remove Logo
               </button>
-              <button
-                type="button"
-                onClick={() => onSelectDefaultLogo('badge')}
-                className="flex-1 px-2.5 py-1.5 rounded-md text-xs font-medium border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                Dark Emblem
-              </button>
-              {logo && (
-                <button
-                  type="button"
-                  onClick={onRemoveLogo}
-                  aria-label="Remove watermark logo"
-                  className="px-2.5 py-1.5 rounded-md text-xs font-medium border border-rose-500/30 hover:bg-rose-500/10 text-rose-600 dark:text-rose-400 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
+            )}
           </div>
         </div>
       </div>
 
-      {/* Resolution Group Summary & Filter Bar */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-3">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Resolution Group Classification
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Every file is automatically classified in priority order (Portrait checks precede 4K size checks; EXIF tags 5–8 auto-swapped).
+      {/* Detected Resolution Groups (Exact W×H & Aspect Ratio Categories for All Images & Videos) */}
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-indigo-500 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Detected Resolution Groups (
+                {groupDisplayMode === 'exact'
+                  ? exactResolutionBuckets.length
+                  : activeCategoryGroups.length}
+                )
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              LocalMark automatically detected the exact pixel resolution for every image and video. Click any resolution group to filter or configure its watermark independently in Step 2:
             </p>
           </div>
 
-          {/* Clean unboxed typographic summary as required by prompt */}
-          <div className="text-xs text-slate-600 dark:text-slate-300 font-mono tabular-nums">
-            {ALL_RESOLUTION_GROUPS.filter((g) => groupCounts[g] > 0).length === 0 ? (
-              <span>No media loaded yet</span>
-            ) : (
-              ALL_RESOLUTION_GROUPS.filter((g) => groupCounts[g] > 0).map((g, idx, arr) => (
-                <React.Fragment key={g}>
-                  <span>
-                    {g}: <strong>{groupCounts[g]}</strong> {groupCounts[g] === 1 ? 'file' : 'files'}
-                  </span>
-                  {idx < arr.length - 1 && (
-                    <span aria-hidden="true" className="mx-2 text-slate-400">
-                      •
-                    </span>
-                  )}
-                </React.Fragment>
-              ))
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupDisplayMode('exact');
+                  setSelectedGroupFilter('ALL');
+                }}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  groupDisplayMode === 'exact'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Exact W×H ({exactResolutionBuckets.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGroupDisplayMode('category');
+                  setSelectedGroupFilter('ALL');
+                }}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  groupDisplayMode === 'category'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Aspect Categories ({activeCategoryGroups.length})
+              </button>
+            </div>
+
+            {items.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearAll}
+                className="text-xs font-medium text-slate-500 hover:text-rose-500 dark:text-slate-400 dark:hover:text-rose-400 transition-colors cursor-pointer whitespace-nowrap px-2 py-1"
+              >
+                Clear All ({items.length})
+              </button>
             )}
           </div>
         </div>
 
-        {/* Interactive Filter Tabs for the 10 Resolution Groups */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
-          <button
-            type="button"
-            onClick={() => setSelectedGroupFilter('ALL')}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              selectedGroupFilter === 'ALL'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-800'
-            }`}
-          >
-            All Groups ({items.length})
-          </button>
-          {ALL_RESOLUTION_GROUPS.map((group) => {
-            const count = groupCounts[group] || 0;
-            const isActive = selectedGroupFilter === group;
-            return (
-              <button
-                key={group}
-                type="button"
-                onClick={() => setSelectedGroupFilter(group)}
-                className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                  isActive
-                    ? 'bg-indigo-600 text-white'
-                    : count > 0
-                      ? 'bg-slate-100 dark:bg-slate-800/70 text-slate-800 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
-                      : 'bg-slate-50 dark:bg-slate-900/40 text-slate-400 dark:text-slate-600'
-                }`}
-              >
-                {group} ({count})
-              </button>
-            );
-          })}
-        </div>
+        {/* Detected Resolution Group Chips */}
+        {items.length === 0 ? (
+          <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+            No media loaded yet — add images or videos above to auto-detect resolutions.
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setSelectedGroupFilter('ALL')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-all cursor-pointer whitespace-nowrap ${
+                selectedGroupFilter === 'ALL'
+                  ? 'border-indigo-500 bg-indigo-600 text-white shadow-sm'
+                  : 'border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:border-indigo-500/60'
+              }`}
+            >
+              <span>All Media</span>
+              <span className="opacity-70">·</span>
+              <span className="font-mono tabular-nums">{items.length} items</span>
+            </button>
+
+            {groupDisplayMode === 'exact' ? (
+              <>
+                {exactResolutionBuckets.map((bucket) => {
+                  const isActive = selectedGroupFilter === bucket.key;
+                  const breakdown = [
+                    bucket.imageCount > 0 ? `${bucket.imageCount} img` : '',
+                    bucket.videoCount > 0 ? `${bucket.videoCount} vid` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(', ');
+                  return (
+                    <div
+                      key={bucket.key}
+                      className={`inline-flex items-center rounded-full border transition-all ${
+                        isActive
+                          ? 'border-indigo-500 bg-indigo-500/15 ring-1 ring-indigo-500/30'
+                          : 'border-slate-200 dark:border-slate-700/80 bg-slate-50/90 dark:bg-[#131b2c] hover:border-indigo-500/50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedGroupFilter(bucket.key)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+                      >
+                        <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+                          {bucket.width} × {bucket.height}
+                        </span>
+                        <span className="text-slate-400 dark:text-slate-500">·</span>
+                        <span className="font-semibold text-slate-800 dark:text-slate-100">
+                          {bucket.count} {bucket.count === 1 ? 'item' : 'items'}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          ({bucket.group} · {breakdown})
+                        </span>
+                      </button>
+                      {onConfigureResolutionScope && (
+                        <button
+                          type="button"
+                          onClick={() => onConfigureResolutionScope(bucket.key)}
+                          aria-label={`Configure watermark for ${bucket.width} by ${bucket.height} resolution group`}
+                          title={`Jump to Step 2 and customize watermark for all ${bucket.count} files at ${bucket.width}×${bucket.height}`}
+                          className="pr-2.5 pl-1.5 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:text-indigo-500 border-l border-slate-200 dark:border-slate-700/80 cursor-pointer whitespace-nowrap"
+                        >
+                          Edit →
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {categoryGroupStats.Corrupted.count > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedGroupFilter('Corrupted')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs transition-all cursor-pointer whitespace-nowrap ${
+                      selectedGroupFilter === 'Corrupted'
+                        ? 'border-rose-500 bg-rose-500/15 text-rose-500'
+                        : 'border-rose-500/30 bg-rose-500/5 text-rose-600 dark:text-rose-400 hover:border-rose-500/60'
+                    }`}
+                  >
+                    <span className="font-semibold">Needs Attention / Corrupted</span>
+                    <span>·</span>
+                    <span className="font-semibold">{categoryGroupStats.Corrupted.count} items</span>
+                    <span className="font-mono text-[11px] opacity-80">(0 × 0)</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              activeCategoryGroups.map((group) => {
+                const stat = categoryGroupStats[group];
+                const isActive = selectedGroupFilter === group;
+                const isCorrupt = group === 'Corrupted';
+                return (
+                  <div
+                    key={group}
+                    className={`inline-flex items-center rounded-full border transition-all ${
+                      isActive
+                        ? 'border-indigo-500 bg-indigo-500/15 ring-1 ring-indigo-500/30'
+                        : isCorrupt
+                          ? 'border-rose-500/30 bg-rose-500/5'
+                          : 'border-slate-200 dark:border-slate-700/80 bg-slate-50/90 dark:bg-[#131b2c] hover:border-indigo-500/50'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedGroupFilter(group)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer whitespace-nowrap"
+                    >
+                      <span
+                        className={`font-semibold ${
+                          isCorrupt
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : 'text-indigo-600 dark:text-indigo-400'
+                        }`}
+                      >
+                        {isCorrupt ? 'Needs Attention / Corrupted' : group}
+                      </span>
+                      <span className="text-slate-400 dark:text-slate-500">·</span>
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                        {stat.count} {stat.count === 1 ? 'item' : 'items'}
+                      </span>
+                      {stat.sampleDims && (
+                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          ({stat.sampleDims})
+                        </span>
+                      )}
+                    </button>
+                    {!isCorrupt && onConfigureResolutionScope && (
+                      <button
+                        type="button"
+                        onClick={() => onConfigureResolutionScope(group)}
+                        aria-label={`Configure watermark for ${group} group`}
+                        title={`Jump to Step 2 and customize watermark for ${group}`}
+                        className="pr-2.5 pl-1.5 py-1.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:text-indigo-500 border-l border-slate-200 dark:border-slate-700/80 cursor-pointer whitespace-nowrap"
+                      >
+                        Edit →
+                      </button>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
 
       {/* Loaded Media Queue Table / Grid */}
@@ -623,18 +746,28 @@ export const Step1AddMedia: React.FC<Step1AddMediaProps> = ({
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">
               {items.length === 0
-                ? 'Click "Add Files", "Add Folder", or load the 10-item Studio Sample Pack to inspect all Resolution Groups.'
-                : 'Try selecting "All Groups" to view all queued files.'}
+                ? 'Drag and drop files here, or use the buttons below to import your images and videos.'
+                : 'Try selecting "All Media" to view all queued files.'}
             </p>
             {items.length === 0 && (
-              <button
-                type="button"
-                onClick={onLoadStudioSamplePack}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>Load Studio Sample Pack (10 Media Files)</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <ImagePlus className="w-4 h-4" />
+                  <span>Select Photos &amp; Videos</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-indigo-500 text-slate-700 dark:text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <FolderOpen className="w-4 h-4 text-indigo-500" />
+                  <span>Import Folder</span>
+                </button>
+              </div>
             )}
           </div>
         ) : (

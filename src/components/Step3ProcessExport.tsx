@@ -21,11 +21,20 @@ import {
 import {
   ActivityLogEntry,
   MediaItem,
+  OutputFormat,
   QueueItemStatus,
+  VideoOutputFormat,
   WatermarkSettings,
 } from '../types/localmark';
 import { formatBytes, formatDurationMmSs } from '../utils/watermarkEngine';
 import { SoundThemeId, SystemSoundSettings } from '../utils/soundAlerts';
+
+export interface FolderSaveProgressState {
+  active: boolean;
+  current: number;
+  total: number;
+  folderName: string;
+}
 
 interface Step3ProcessExportProps {
   items: MediaItem[];
@@ -39,6 +48,7 @@ interface Step3ProcessExportProps {
   recentOutputFolders: string[];
   selectedOutputFolder: string;
   onSelectOutputFolder: (folderPath: string) => void;
+  onUpdateOutputSettings: (patch: Partial<WatermarkSettings['output']>) => void;
   onStartProcessing: () => void;
   onTogglePause: () => void;
   onCancelProcessing: () => void;
@@ -47,6 +57,7 @@ interface Step3ProcessExportProps {
   onDownloadSingleItem: (item: MediaItem) => void;
   onRemoveItem: (id: string) => void;
   onSaveToFolder: () => void;
+  folderSaveProgress?: FolderSaveProgressState | null;
   onDownloadZip: () => void;
   onClearActivityLog: () => void;
   onMinimizeToTray: () => void;
@@ -69,6 +80,7 @@ export const Step3ProcessExport: React.FC<Step3ProcessExportProps> = ({
   recentOutputFolders,
   selectedOutputFolder,
   onSelectOutputFolder,
+  onUpdateOutputSettings,
   onStartProcessing,
   onTogglePause,
   onCancelProcessing,
@@ -77,6 +89,7 @@ export const Step3ProcessExport: React.FC<Step3ProcessExportProps> = ({
   onDownloadSingleItem,
   onRemoveItem,
   onSaveToFolder,
+  folderSaveProgress,
   onDownloadZip,
   onClearActivityLog,
   onMinimizeToTray,
@@ -275,46 +288,106 @@ export const Step3ProcessExport: React.FC<Step3ProcessExportProps> = ({
           </div>
         </div>
 
-        {/* Export Destination & Archive Bar */}
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300 shrink-0">
-              Output Directory:
+        {/* Format Conversion & Export Destination Bar */}
+        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          {/* Quick Image (JPG/PNG) & Video (MP4/MOV) Format Conversion Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-2">
+                <label htmlFor="step3-image-format" className="font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  Image Format:
+                </label>
+                <select
+                  id="step3-image-format"
+                  disabled={isProcessing}
+                  value={settings.output.format}
+                  onChange={(e) =>
+                    onUpdateOutputSettings({ format: e.target.value as OutputFormat })
+                  }
+                  className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-medium disabled:opacity-50"
+                >
+                  <option value="original">Original (Keep)</option>
+                  <option value="jpeg">Convert to JPG (.jpg)</option>
+                  <option value="png">Convert to PNG (.png)</option>
+                  <option value="webp">Convert to WebP (.webp)</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label htmlFor="step3-video-format" className="font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                  Video Format:
+                </label>
+                <select
+                  id="step3-video-format"
+                  disabled={isProcessing}
+                  value={settings.output.videoFormat || 'original'}
+                  onChange={(e) =>
+                    onUpdateOutputSettings({ videoFormat: e.target.value as VideoOutputFormat })
+                  }
+                  className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 font-medium disabled:opacity-50"
+                >
+                  <option value="original">Original (Keep)</option>
+                  <option value="mp4">Convert to MP4 (.mp4)</option>
+                  <option value="mov">Convert to MOV (.mov)</option>
+                </select>
+              </div>
+            </div>
+
+            <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+              {settings.output.preserveOriginalQuality !== false
+                ? '100% Original Resolution & Quality Locked'
+                : `Custom Quality: ${Math.round(settings.output.quality * 100)}%`}
             </span>
-            <select
-              aria-label="Select recent output folder"
-              value={selectedOutputFolder}
-              onChange={(e) => onSelectOutputFolder(e.target.value)}
-              className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono text-xs text-slate-800 dark:text-slate-200 flex-1 max-w-md"
-            >
-              {recentOutputFolders.map((folder) => (
-                <option key={folder} value={folder}>
-                  {folder}
-                </option>
-              ))}
-            </select>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onSaveToFolder}
-              disabled={counts.done === 0}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <FolderOutput className="w-4 h-4" />
-              <span>Save to Folder ({counts.done})</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-300 shrink-0">
+                Output Directory:
+              </span>
+              <select
+                aria-label="Select recent output folder"
+                value={selectedOutputFolder}
+                onChange={(e) => onSelectOutputFolder(e.target.value)}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono text-xs text-slate-800 dark:text-slate-200 flex-1 max-w-md"
+              >
+                {recentOutputFolders.length === 0 ? (
+                  <option value="">Choose folder when saving…</option>
+                ) : (
+                  recentOutputFolders.map((folder) => (
+                    <option key={folder} value={folder}>
+                      {folder}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
 
-            <button
-              type="button"
-              onClick={onDownloadZip}
-              disabled={counts.done === 0}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <FileArchive className="w-4 h-4" />
-              <span>Download as ZIP (Level 0 Fast Store)</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onSaveToFolder}
+                disabled={counts.done === 0 || Boolean(folderSaveProgress?.active)}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FolderOutput className="w-4 h-4" />
+                <span>
+                  {folderSaveProgress?.active
+                    ? `Saving ${folderSaveProgress.current} / ${folderSaveProgress.total}…`
+                    : `Save All to Folder (${counts.done})`}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onDownloadZip}
+                disabled={counts.done === 0}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <FileArchive className="w-4 h-4" />
+                <span>Download as ZIP (Level 0 Fast Store)</span>
+              </button>
+            </div>
           </div>
         </div>
 

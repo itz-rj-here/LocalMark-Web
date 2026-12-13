@@ -310,6 +310,167 @@ test('groupItemsByExactResolution and getMergedSettingsForItem support exact WxH
   const merged = getMergedSettingsForItem(settingsWithBothOverrides, mockItems[0]);
   assert.equal(merged.scale, 32);
   assert.equal(merged.position, 'top-left');
+
+  // getMergedSettingsForGroup with parentCategoryGroup matches getMergedSettingsForItem
+  const scopeMerged = getMergedSettingsForGroup(
+    settingsWithBothOverrides,
+    'RES:2560x1440',
+    'Landscape 16:9'
+  );
+  assert.equal(scopeMerged.scale, 32);
+  assert.equal(scopeMerged.position, 'top-left');
 });
+
+import {
+  parseIsoBmffVideoMetadata,
+  rebrandMp4ToMov,
+  sanitizeFilenameForFs,
+} from './watermarkEngine';
+
+test('groupItemsByExactResolution tracks both imageCount and videoCount per exact resolution', () => {
+  const mixed = [
+    {
+      id: 'img_1',
+      name: 'frame.jpg',
+      path: 'frame.jpg',
+      mediaType: 'image' as const,
+      mimeType: 'image/jpeg',
+      sizeBytes: 1000,
+      rawWidth: 1920,
+      rawHeight: 1080,
+      width: 1920,
+      height: 1080,
+      exif: {},
+      group: 'Landscape 16:9' as const,
+      thumbnailUrl: '',
+      status: 'waiting' as const,
+      progress: 0,
+    },
+    {
+      id: 'vid_1',
+      name: 'clip.mov',
+      path: 'clip.mov',
+      mediaType: 'video' as const,
+      mimeType: 'video/quicktime',
+      sizeBytes: 5000,
+      rawWidth: 1920,
+      rawHeight: 1080,
+      width: 1920,
+      height: 1080,
+      exif: {},
+      group: 'Landscape 16:9' as const,
+      thumbnailUrl: '',
+      status: 'waiting' as const,
+      progress: 0,
+    },
+  ];
+  const buckets = groupItemsByExactResolution(mixed);
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].count, 2);
+  assert.equal(buckets[0].imageCount, 1);
+  assert.equal(buckets[0].videoCount, 1);
+});
+
+test('formatOutputFilename supports JPG/PNG image conversion and MP4/MOV video conversion', () => {
+  assert.equal(
+    formatOutputFilename('{name}_wm.{ext}', 'photo.webp', 'jpeg', 1, false, '2026-12-10', 'original'),
+    'photo_wm.jpg'
+  );
+  assert.equal(
+    formatOutputFilename('{name}_wm.{ext}', 'photo.jpg', 'png', 1, false, '2026-12-10', 'original'),
+    'photo_wm.png'
+  );
+  assert.equal(
+    formatOutputFilename('{name}_wm.{ext}', 'reel.mp4', 'original', 1, true, '2026-12-10', 'mov'),
+    'reel_wm.mov'
+  );
+  assert.equal(
+    formatOutputFilename('{name}_wm.{ext}', 'camera.mov', 'original', 1, true, '2026-12-10', 'mp4'),
+    'camera_wm.mp4'
+  );
+  assert.equal(
+    formatOutputFilename('{name}_wm.{ext}', 'camera.mov', 'original', 1, true, '2026-12-10', 'original'),
+    'camera_wm.mov'
+  );
+});
+
+test('sanitizeFilenameForFs strips illegal OS/FSAPI characters cleanly', () => {
+  assert.equal(sanitizeFilenameForFs('shoot:01/test*file?.jpg'), 'shoot_01_test_file_.jpg');
+  const used = new Set<string>();
+  assert.equal(resolveCollisionFilename('a/b:c.png', used), 'a_b_c.png');
+  assert.equal(resolveCollisionFilename('a/b:c.png', used), 'a_b_c_2.png');
+});
+
+test('parseIsoBmffVideoMetadata reads MP4/MOV dimensions and 90-degree rotation matrix, and rebrandMp4ToMov sets qt brand', () => {
+  // Construct minimal valid ISOBMFF buffer: ftyp + moov(mvhd + trak(tkhd))
+  const buildMiniMp4 = (w: number, h: number, rotated90: boolean): Uint8Array => {
+    const tkhdSize = 8 + 84; // 8-byte header + 84-byte v0 tkhd payload
+    const trakSize = 8 + tkhdSize;
+    const mvhdSize = 8 + 20;
+    const moovSize = 8 + mvhdSize + trakSize;
+    const ftypSize = 16;
+    const buf = new Uint8Array(ftypSize + moovSize);
+    const view = new DataView(buf.buffer);
+    const writeType = (off: number, s: string) => {
+      for (let i = 0; i < 4; i++) buf[off + i] = s.charCodeAt(i);
+    };
+
+    // ftyp box ('isom')
+    view.setUint32(0, ftypSize, false);
+    writeType(4, 'ftyp');
+    writeType(8, 'isom');
+    view.setUint32(12, 512, false);
+
+    // moov box
+    let p = ftypSize;
+    view.setUint32(p, moovSize, false);
+    writeType(p + 4, 'moov');
+    p += 8;
+
+    // mvhd box (timescale=1000, duration=15000 -> 15s)
+    view.setUint32(p, mvhdSize, false);
+    writeType(p + 4, 'mvhd');
+    view.setUint32(p + 8 + 12, 1000, false);
+    view.setUint32(p + 8 + 16, 15000, false);
+    p += mvhdSize;
+
+    // trak box
+    view.setUint32(p, trakSize, false);
+    writeType(p + 4, 'trak');
+    p += 8;
+
+    // tkhd box (v0)
+    view.setUint32(p, tkhdSize, false);
+    writeType(p + 4, 'tkhd');
+    const payload = p + 8;
+    const matrixOff = payload + 40;
+    if (rotated90) {
+      // 90° rotation matrix: [0, 1, 0, -1, 0, 0, ...]
+      view.setInt32(matrixOff, 0, false);
+      view.setInt32(matrixOff + 4, 1 << 16, false);
+      view.setInt32(matrixOff + 12, -(1 << 16), false);
+      view.setInt32(matrixOff + 16, 0, false);
+    } else {
+      // Identity matrix: [1, 0, 0, 0, 1, 0, ...]
+      view.setInt32(matrixOff, 1 << 16, false);
+      view.setInt32(matrixOff + 16, 1 << 16, false);
+    }
+    view.setUint32(payload + 76, w * 65536, false);
+    view.setUint32(payload + 80, h * 65536, false);
+    return buf;
+  };
+
+  const landscapeMp4 = buildMiniMp4(1920, 1080, false);
+  const meta1 = parseIsoBmffVideoMetadata(landscapeMp4);
+  assert.deepEqual(meta1, { width: 1920, height: 1080, durationSec: 15 });
+
+  const portraitPhoneMov = buildMiniMp4(1920, 1080, true);
+  const meta2 = parseIsoBmffVideoMetadata(portraitPhoneMov);
+  assert.deepEqual(meta2, { width: 1080, height: 1920, durationSec: 15 });
+
+  const rebranded = rebrandMp4ToMov(landscapeMp4);
+  assert.equal(String.fromCharCode(rebranded[8], rebranded[9], rebranded[10], rebranded[11]), 'qt  ');
+});
+
 
 

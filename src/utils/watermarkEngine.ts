@@ -7,6 +7,7 @@ import {
   ResolutionGroup,
   ResolutionTargetScope,
   SmartWarning,
+  VideoOutputFormat,
   WatermarkCoreSettings,
   WatermarkLogo,
   WatermarkPosition,
@@ -50,6 +51,7 @@ export const DEFAULT_WATERMARK_SETTINGS: WatermarkSettings = {
   ...DEFAULT_CORE_SETTINGS,
   output: {
     format: 'original',
+    videoFormat: 'original',
     quality: 1.0,
     preserveOriginalQuality: true,
     resizeEnabled: false,
@@ -250,12 +252,14 @@ export interface ExactResolutionBucket {
   group: ResolutionGroup;
   megapixels: string;
   count: number;
+  imageCount: number;
+  videoCount: number;
   items: MediaItem[];
 }
 
 /**
- * Groups all valid loaded media items by their exact pixel dimensions (width × height)
- * so users can select a group of same-resolution images and configure watermarks per resolution.
+ * Groups all valid loaded media items (both images and videos) by their exact pixel dimensions (width × height)
+ * so users can select a group of same-resolution images/videos and configure watermarks per resolution.
  */
 export function groupItemsByExactResolution(items: MediaItem[]): ExactResolutionBucket[] {
   const map = new Map<ExactResolutionKey, ExactResolutionBucket>();
@@ -265,8 +269,11 @@ export function groupItemsByExactResolution(items: MediaItem[]): ExactResolution
     }
     const key = getExactResolutionKey(item.width, item.height);
     const existing = map.get(key);
+    const isVideo = item.mediaType === 'video';
     if (existing) {
       existing.count += 1;
+      if (isVideo) existing.videoCount += 1;
+      else existing.imageCount += 1;
       existing.items.push(item);
     } else {
       const mp = ((item.width * item.height) / 1_000_000).toFixed(2);
@@ -278,6 +285,8 @@ export function groupItemsByExactResolution(items: MediaItem[]): ExactResolution
         group: item.group,
         megapixels: `${mp} MP`,
         count: 1,
+        imageCount: isVideo ? 0 : 1,
+        videoCount: isVideo ? 1 : 0,
         items: [item],
       });
     }
@@ -290,20 +299,25 @@ export function groupItemsByExactResolution(items: MediaItem[]): ExactResolution
 
 /**
  * Merge global settings with any per-group or exact-resolution override for the given key.
+ * When editing an exact resolution key (RES:WxH), optionally inherit from its ResolutionGroup category first
+ * so the inspector controls always stay in sync with `getMergedSettingsForItem`.
  */
 export function getMergedSettingsForGroup(
   settings: WatermarkSettings,
-  groupOrScope: ResolutionTargetScope | string
+  groupOrScope: ResolutionTargetScope | string,
+  parentCategoryGroup?: ResolutionGroup
 ): WatermarkCoreSettings {
   if (groupOrScope === 'GLOBAL') {
     return { ...settings };
   }
-  const override = settings.groupOverrides[groupOrScope];
-  if (!override) {
-    return { ...settings };
-  }
+  const categoryOverride =
+    parentCategoryGroup && groupOrScope.startsWith('RES:')
+      ? settings.groupOverrides[parentCategoryGroup] || {}
+      : {};
+  const override = settings.groupOverrides[groupOrScope] || {};
   return {
     ...settings,
+    ...categoryOverride,
     ...override,
   };
 }
@@ -596,7 +610,8 @@ export function evaluateSmartWarnings(
 }
 
 /**
- * Formats an output filename using pattern tokens {name}, {ext}, {date}, {index}
+ * Formats an output filename using pattern tokens {name}, {ext}, {date}, {index}.
+ * Supports image conversion (original, jpg, png, webp) and video conversion (original, mp4, mov).
  */
 export function formatOutputFilename(
   pattern: string,
@@ -604,7 +619,8 @@ export function formatOutputFilename(
   outputFormat: OutputFormat,
   indexOneBased: number,
   isVideo: boolean = false,
-  dateOverride?: string
+  dateOverride?: string,
+  videoFormat: VideoOutputFormat = 'original'
 ): string {
   const lastDot = originalFilename.lastIndexOf('.');
   const baseName = lastDot > 0 ? originalFilename.slice(0, lastDot) : originalFilename;
@@ -612,7 +628,13 @@ export function formatOutputFilename(
 
   let ext = sourceExt;
   if (isVideo) {
-    ext = 'mp4';
+    if (videoFormat === 'mp4') {
+      ext = 'mp4';
+    } else if (videoFormat === 'mov') {
+      ext = 'mov';
+    } else {
+      ext = ['mp4', 'mov', 'webm', 'm4v', 'mkv', 'ogg'].includes(sourceExt) ? sourceExt : 'mp4';
+    }
   } else if (outputFormat !== 'original') {
     ext = outputFormat === 'jpeg' ? 'jpg' : outputFormat;
   }
@@ -634,17 +656,31 @@ export function formatOutputFilename(
 }
 
 /**
+ * Sanitizes a filename so the File System Access API (`dirHandle.getFileHandle`)
+ * and OS file systems accept every file without throwing `TypeError: Name is not allowed`.
+ */
+export function sanitizeFilenameForFs(filename: string): string {
+  const cleaned = filename
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^\.+/, '');
+  return cleaned.length > 0 ? cleaned : 'watermarked_file.jpg';
+}
+
+/**
  * Resolves filename collisions by appending _2, _3, etc. before the file extension.
  */
 export function resolveCollisionFilename(desiredName: string, existingNames: Set<string>): string {
-  if (!existingNames.has(desiredName)) {
-    existingNames.add(desiredName);
-    return desiredName;
+  const safeDesired = sanitizeFilenameForFs(desiredName);
+  if (!existingNames.has(safeDesired)) {
+    existingNames.add(safeDesired);
+    return safeDesired;
   }
 
-  const lastDot = desiredName.lastIndexOf('.');
-  const base = lastDot > 0 ? desiredName.slice(0, lastDot) : desiredName;
-  const ext = lastDot > 0 ? desiredName.slice(lastDot) : '';
+  const lastDot = safeDesired.lastIndexOf('.');
+  const base = lastDot > 0 ? safeDesired.slice(0, lastDot) : safeDesired;
+  const ext = lastDot > 0 ? safeDesired.slice(lastDot) : '';
 
   let counter = 2;
   while (existingNames.has(`${base}_${counter}${ext}`)) {
@@ -653,6 +689,121 @@ export function resolveCollisionFilename(desiredName: string, existingNames: Set
   const resolved = `${base}_${counter}${ext}`;
   existingNames.add(resolved);
   return resolved;
+}
+
+/**
+ * Lightweight ISOBMFF (MP4 / MOV / M4V) container parser that scans `moov -> trak -> tkhd`
+ * to extract exact video width, height (including 90°/270° phone rotation matrices), and duration.
+ * Used as a fast binary fallback when a browser's `<video>` decoder cannot play a codec (e.g. HEVC/ProRes .mov).
+ */
+export function parseIsoBmffVideoMetadata(bytes: Uint8Array): {
+  width: number;
+  height: number;
+  durationSec?: number;
+} | null {
+  if (bytes.length < 16) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  const readType = (offset: number): string =>
+    String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+
+  let bestW = 0;
+  let bestH = 0;
+  let durationSec: number | undefined;
+
+  const scanBoxes = (start: number, end: number, depth: number) => {
+    if (depth > 6) return;
+    let pos = start;
+    while (pos + 8 <= end) {
+      let size = view.getUint32(pos, false);
+      const type = readType(pos + 4);
+      let headerLen = 8;
+
+      if (size === 1 && pos + 16 <= end) {
+        // 64-bit extended size
+        const hi = view.getUint32(pos + 8, false);
+        const lo = view.getUint32(pos + 12, false);
+        size = hi * 0x100000000 + lo;
+        headerLen = 16;
+      } else if (size === 0) {
+        size = end - pos;
+      }
+
+      if (size < headerLen || pos + size > end) break;
+      const boxEnd = pos + size;
+      const payloadStart = pos + headerLen;
+
+      if (type === 'moov' || type === 'trak') {
+        scanBoxes(payloadStart, boxEnd, depth + 1);
+      } else if (type === 'mvhd' && payloadStart + 20 <= boxEnd) {
+        const version = bytes[payloadStart];
+        if (version === 0 && payloadStart + 20 <= boxEnd) {
+          const timescale = view.getUint32(payloadStart + 12, false);
+          const duration = view.getUint32(payloadStart + 16, false);
+          if (timescale > 0 && duration > 0) {
+            durationSec = duration / timescale;
+          }
+        } else if (version === 1 && payloadStart + 32 <= boxEnd) {
+          const timescale = view.getUint32(payloadStart + 20, false);
+          const durHi = view.getUint32(payloadStart + 24, false);
+          const durLo = view.getUint32(payloadStart + 28, false);
+          const duration = durHi * 0x100000000 + durLo;
+          if (timescale > 0 && duration > 0) {
+            durationSec = duration / timescale;
+          }
+        }
+      } else if (type === 'tkhd') {
+        const version = bytes[payloadStart];
+        // Matrix starts at offset 40 (v0) or 52 (v1); width/height follow 36-byte matrix at 76 (v0) or 88 (v1)
+        const matrixOffset = version === 1 ? payloadStart + 52 : payloadStart + 40;
+        const dimsOffset = version === 1 ? payloadStart + 88 : payloadStart + 76;
+        if (dimsOffset + 8 <= boxEnd) {
+          const rawW = view.getUint32(dimsOffset, false) / 65536;
+          const rawH = view.getUint32(dimsOffset + 4, false) / 65536;
+          if (rawW >= 16 && rawH >= 16 && rawW <= 16384 && rawH <= 16384) {
+            // Check 3x3 fixed-point 16.16 transformation matrix [a, b, u, c, d, v, x, y, w]
+            const a = view.getInt32(matrixOffset, false) / 65536;
+            const b = view.getInt32(matrixOffset + 4, false) / 65536;
+            const c = view.getInt32(matrixOffset + 12, false) / 65536;
+            const d = view.getInt32(matrixOffset + 16, false) / 65536;
+            const isRotated90Or270 =
+              Math.abs(a) < 0.01 && Math.abs(d) < 0.01 && Math.abs(b) > 0.5 && Math.abs(c) > 0.5;
+            const effW = Math.round(isRotated90Or270 ? rawH : rawW);
+            const effH = Math.round(isRotated90Or270 ? rawW : rawH);
+            if (effW * effH > bestW * bestH) {
+              bestW = effW;
+              bestH = effH;
+            }
+          }
+        }
+      }
+
+      pos = boxEnd;
+    }
+  };
+
+  scanBoxes(0, bytes.length, 0);
+  if (bestW > 0 && bestH > 0) {
+    return { width: bestW, height: bestH, durationSec };
+  }
+  return null;
+}
+
+/**
+ * Rebrands an ISO Base Media (MP4) `ftyp` header major brand to QuickTime (`qt  `)
+ * so exported `.mov` files identify cleanly as QuickTime Movie containers.
+ */
+export function rebrandMp4ToMov(bytes: Uint8Array): Uint8Array {
+  if (bytes.length < 16) return bytes;
+  const type = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+  if (type !== 'ftyp') return bytes;
+  const out = new Uint8Array(bytes);
+  // Set major_brand = 'qt  '
+  out[8] = 0x71; // 'q'
+  out[9] = 0x74; // 't'
+  out[10] = 0x20; // ' '
+  out[11] = 0x20; // ' '
+  return out;
 }
 
 /**

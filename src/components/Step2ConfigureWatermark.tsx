@@ -30,6 +30,7 @@ import {
   Preset,
   ResolutionGroup,
   ResolutionTargetScope,
+  VideoOutputFormat,
   WatermarkCoreSettings,
   WatermarkLogo,
   WatermarkPosition,
@@ -72,6 +73,7 @@ interface Step2ConfigureWatermarkProps {
   onSaveCustomPreset: (name: string, description: string) => void;
   onDeleteCustomPreset: (id: string) => void;
   onImportPresetsJson: (presets: Preset[]) => void;
+  initialScope?: ResolutionTargetScope;
   onPrevStep: () => void;
   onNextStep: () => void;
 }
@@ -106,6 +108,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
   onSaveCustomPreset,
   onDeleteCustomPreset,
   onImportPresetsJson,
+  initialScope,
   onPrevStep,
   onNextStep,
 }) => {
@@ -117,8 +120,19 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
   const [viewMode, setViewMode] = useState<'split' | 'before' | 'after'>('split');
   const [splitPercent, setSplitPercent] = useState<number>(50);
   const [zoom, setZoom] = useState<number>(1);
-  const [editingScope, setEditingScope] = useState<ResolutionTargetScope>('GLOBAL');
-  const [resolutionPickerTab, setResolutionPickerTab] = useState<'exact' | 'category'>('exact');
+  const [editingScope, setEditingScope] = useState<ResolutionTargetScope>(initialScope || 'GLOBAL');
+  const [resolutionPickerTab, setResolutionPickerTab] = useState<'exact' | 'category'>(
+    initialScope && initialScope !== 'GLOBAL' && !initialScope.startsWith('RES:') ? 'category' : 'exact'
+  );
+
+  // Sync if user jumped directly to a specific resolution group from Step 1
+  useEffect(() => {
+    if (!initialScope) return;
+    setEditingScope(initialScope);
+    if (initialScope !== 'GLOBAL') {
+      setResolutionPickerTab(initialScope.startsWith('RES:') ? 'exact' : 'category');
+    }
+  }, [initialScope]);
 
   // Group all loaded items by exact W×H pixel resolution
   const exactResolutionBuckets = React.useMemo(
@@ -195,13 +209,16 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
 
-  // Determine the active CoreSettings being edited (Global, Category Group, or Exact W×H Resolution)
+  // Determine the active CoreSettings being edited (Global -> Category Group -> Exact W×H Resolution)
   const activeCoreSettings: WatermarkCoreSettings = React.useMemo(() => {
     if (editingScope === 'GLOBAL') {
       return settings;
     }
-    return getMergedSettingsForGroup(settings, editingScope);
-  }, [settings, editingScope]);
+    const matchingBucket = editingScope.startsWith('RES:')
+      ? exactResolutionBuckets.find((b) => b.key === editingScope)
+      : undefined;
+    return getMergedSettingsForGroup(settings, editingScope, matchingBucket?.group);
+  }, [settings, editingScope, exactResolutionBuckets]);
 
   // Determine the effective settings for the currently previewed item (merges Global -> Category -> Exact W×H)
   const previewCoreSettings: WatermarkCoreSettings = React.useMemo(() => {
@@ -353,7 +370,9 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
         selectedItem.name,
         settings.output.format,
         1,
-        selectedItem.mediaType === 'video'
+        selectedItem.mediaType === 'video',
+        undefined,
+        settings.output.videoFormat || 'original'
       )
     : 'photo_watermarked.jpg';
 
@@ -734,12 +753,19 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="text-indigo-500">{selectedItem.group}</span>
-                  {settings.groupOverrides[selectedItem.group] && (
+                  {settings.groupOverrides[getExactResolutionKey(selectedItem.width, selectedItem.height)] ? (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="text-amber-500">Group Override Active</span>
+                      <span className="text-amber-500 font-semibold">
+                        Custom {selectedItem.width}×{selectedItem.height} Override Active
+                      </span>
                     </>
-                  )}
+                  ) : settings.groupOverrides[selectedItem.group] ? (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-amber-500 font-semibold">Group Override Active</span>
+                    </>
+                  ) : null}
                 </div>
               ) : (
                 <span>No file selected</span>
@@ -1002,41 +1028,101 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
               </div>
 
               {resolutionPickerTab === 'exact' ? (
-                <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto custom-scrollbar-thin pr-0.5">
-                  {exactResolutionBuckets.map((bucket) => {
-                    const isSelected = editingScope === bucket.key;
-                    const hasOverride = Boolean(settings.groupOverrides[bucket.key]);
-                    return (
-                      <button
-                        key={bucket.key}
-                        type="button"
-                        onClick={() => handleSelectResolutionScope(bucket.key)}
-                        className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-1.5 ${
-                          isSelected
-                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
-                            : hasOverride
-                              ? 'border-indigo-500/40 bg-indigo-500/5 text-slate-800 dark:text-slate-200'
-                              : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="font-mono tabular-nums text-[11px] font-semibold leading-tight">
-                            {bucket.width}×{bucket.height}
-                            {hasOverride ? ' ★' : ''}
+                <div className="space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto custom-scrollbar-thin pr-0.5">
+                    {exactResolutionBuckets.map((bucket) => {
+                      const isSelected = editingScope === bucket.key;
+                      const hasOverride = Boolean(settings.groupOverrides[bucket.key]);
+                      const mediaSummary = [
+                        bucket.imageCount > 0 ? `${bucket.imageCount} img` : '',
+                        bucket.videoCount > 0 ? `${bucket.videoCount} vid` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
+                      return (
+                        <button
+                          key={bucket.key}
+                          type="button"
+                          onClick={() => handleSelectResolutionScope(bucket.key)}
+                          className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-1.5 ${
+                            isSelected
+                              ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-200 ring-1 ring-indigo-500/30'
+                              : hasOverride
+                                ? 'border-amber-500/40 bg-amber-500/5 text-slate-800 dark:text-slate-200'
+                                : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono tabular-nums text-[11px] font-semibold leading-tight flex items-center gap-1">
+                              <span>
+                                {bucket.width}×{bucket.height}
+                              </span>
+                              {hasOverride && (
+                                <span className="text-[9px] font-sans px-1 py-0.2 rounded bg-amber-500/20 text-amber-600 dark:text-amber-300">
+                                  Custom
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
+                              {bucket.group}
+                            </div>
                           </div>
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400 leading-tight">
-                            {bucket.group}
-                          </div>
-                        </div>
-                        <span className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
-                          {bucket.count} {bucket.count === 1 ? 'img' : 'imgs'}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <span className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400 shrink-0 text-right">
+                            {mediaSummary || `${bucket.count} file`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Quick Step-Through Navigator for Resolution Groups */}
+                  {exactResolutionBuckets.length > 1 && (
+                    <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+                      <span className="text-slate-500 dark:text-slate-400 font-mono">
+                        {
+                          exactResolutionBuckets.filter((b) =>
+                            Boolean(settings.groupOverrides[b.key])
+                          ).length
+                        }{' '}
+                        / {exactResolutionBuckets.length} resolutions customized
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const idx = exactResolutionBuckets.findIndex(
+                              (b) => b.key === editingScope
+                            );
+                            const prevIdx =
+                              idx <= 0 ? exactResolutionBuckets.length - 1 : idx - 1;
+                            handleSelectResolutionScope(exactResolutionBuckets[prevIdx].key);
+                          }}
+                          className="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 cursor-pointer"
+                        >
+                          ← Prev Group
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const idx = exactResolutionBuckets.findIndex(
+                              (b) => b.key === editingScope
+                            );
+                            const nextIdx =
+                              idx < 0 || idx >= exactResolutionBuckets.length - 1
+                                ? 0
+                                : idx + 1;
+                            handleSelectResolutionScope(exactResolutionBuckets[nextIdx].key);
+                          }}
+                          className="px-2 py-0.5 rounded border border-indigo-500/40 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 font-medium cursor-pointer"
+                        >
+                          Next Group →
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ) : (
-                <div className="grid grid-cols-2 gap-1.5 max-h-36 overflow-y-auto custom-scrollbar-thin pr-0.5">
+                <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto custom-scrollbar-thin pr-0.5">
                   {ALL_RESOLUTION_GROUPS.filter((g) => g !== 'Corrupted').map((g) => {
                     const isSelected = editingScope === g;
                     const hasOverride = Boolean(settings.groupOverrides[g]);
@@ -1048,9 +1134,9 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                         onClick={() => handleSelectResolutionScope(g)}
                         className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex items-center justify-between gap-1.5 ${
                           isSelected
-                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-200'
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-200 ring-1 ring-indigo-500/30'
                             : hasOverride
-                              ? 'border-indigo-500/40 bg-indigo-500/5 text-slate-800 dark:text-slate-200'
+                              ? 'border-amber-500/40 bg-amber-500/5 text-slate-800 dark:text-slate-200'
                               : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
                         }`}
                       >
@@ -1068,15 +1154,15 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
               )}
             </div>
 
-            {/* Active Scope Status & Matching Images Switcher */}
+            {/* Active Scope Status & Matching Images/Videos Switcher */}
             {editingScope !== 'GLOBAL' && (
               <div className="p-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/20 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
                   <span className="text-indigo-700 dark:text-indigo-300 font-medium">
-                    Customizing watermark for{' '}
-                    <strong className="font-mono">{formatResolutionScopeLabel(editingScope)}</strong> (
-                    {scopeMatchingItems.length}{' '}
-                    {scopeMatchingItems.length === 1 ? 'matching file' : 'matching files'})
+                    Applies automatically to all{' '}
+                    <strong>{scopeMatchingItems.length}</strong>{' '}
+                    {scopeMatchingItems.length === 1 ? 'image/video' : 'images & videos'} at{' '}
+                    <strong className="font-mono">{formatResolutionScopeLabel(editingScope)}</strong>
                   </span>
                 </div>
                 {scopeMatchingItems.length > 0 && (
@@ -1094,6 +1180,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                               : 'bg-white/80 dark:bg-slate-900/80 text-slate-700 dark:text-slate-300 hover:bg-indigo-500/20'
                           }`}
                         >
+                          {mItem.mediaType === 'video' ? '🎬 ' : ''}
                           {mItem.name}
                         </button>
                       );
@@ -1116,7 +1203,6 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                       ...(locked
                         ? {
                             resizeEnabled: false,
-                            format: 'original',
                             quality: 1.0,
                           }
                         : {}),
@@ -1824,7 +1910,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label htmlFor="out-format" className="block text-slate-500 dark:text-slate-400 mb-1">
-                      Output Format
+                      Image Output Format
                     </label>
                     <select
                       id="out-format"
@@ -1835,34 +1921,67 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                       className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                     >
                       <option value="original">Original (Keep Source)</option>
-                      <option value="jpeg">JPEG</option>
-                      <option value="png">PNG (Lossless)</option>
-                      <option value="webp">WebP</option>
+                      <option value="jpeg">Convert to JPG (.jpg)</option>
+                      <option value="png">Convert to PNG (.png)</option>
+                      <option value="webp">Convert to WebP (.webp)</option>
                     </select>
                   </div>
 
                   <div>
-                    <div className="flex justify-between mb-1">
-                      <label htmlFor="out-quality" className="text-slate-500 dark:text-slate-400">
-                        Codec Quality
-                      </label>
-                      <span className="font-mono tabular-nums">
-                        {settings.output.quality.toFixed(2)}
-                      </span>
-                    </div>
-                    <input
-                      id="out-quality"
-                      type="range"
-                      min={0.1}
-                      max={1.0}
-                      step={0.02}
-                      value={settings.output.quality}
+                    <label htmlFor="out-video-format" className="block text-slate-500 dark:text-slate-400 mb-1">
+                      Video Output Format
+                    </label>
+                    <select
+                      id="out-video-format"
+                      value={settings.output.videoFormat || 'original'}
                       onChange={(e) =>
-                        onUpdateOutputSettings({ quality: Number(e.target.value) })
+                        onUpdateOutputSettings({
+                          videoFormat: e.target.value as VideoOutputFormat,
+                        })
                       }
-                      className="w-full accent-indigo-600 mt-1.5"
-                    />
+                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                    >
+                      <option value="original">Original (Keep Source)</option>
+                      <option value="mp4">Convert to MP4 (.mp4)</option>
+                      <option value="mov">Convert to MOV (.mov)</option>
+                    </select>
                   </div>
+                </div>
+
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <label htmlFor="out-quality" className="text-slate-500 dark:text-slate-400">
+                      Codec Quality {settings.output.preserveOriginalQuality !== false ? '(Locked 100%)' : ''}
+                    </label>
+                    <span className="font-mono tabular-nums">
+                      {Math.round(
+                        (settings.output.preserveOriginalQuality !== false
+                          ? 1.0
+                          : settings.output.quality) * 100
+                      )}
+                      %
+                    </span>
+                  </div>
+                  <input
+                    id="out-quality"
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.02}
+                    disabled={settings.output.preserveOriginalQuality !== false}
+                    value={
+                      settings.output.preserveOriginalQuality !== false
+                        ? 1.0
+                        : settings.output.quality
+                    }
+                    onChange={(e) =>
+                      onUpdateOutputSettings({
+                        preserveOriginalQuality: false,
+                        quality: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-indigo-600 disabled:opacity-50"
+                  />
                 </div>
 
                 {/* Filename Pattern */}

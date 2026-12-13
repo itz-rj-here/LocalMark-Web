@@ -39,6 +39,7 @@ export type FitMode = 'relative' | 'fixed';
 export type ReferenceSide = 'shorter' | 'longer';
 export type WatermarkType = 'logo' | 'text' | 'both';
 export type OutputFormat = 'original' | 'jpeg' | 'png' | 'webp';
+export type VideoOutputFormat = 'original' | 'mp4' | 'mov';
 
 export interface FontOption {
   id: string;
@@ -96,7 +97,8 @@ export type ExactResolutionKey = `RES:${number}x${number}`;
 export type ResolutionTargetScope = 'GLOBAL' | ResolutionGroup | ExactResolutionKey;
 
 export interface OutputSettings {
-  format: OutputFormat; // default 'original'
+  format: OutputFormat; // Image output format: default 'original'
+  videoFormat: VideoOutputFormat; // Video output format: default 'original' (original | mp4 | mov)
   quality: number; // 0.1 to 1.0, default 1.0 (100% quality)
   preserveOriginalQuality?: boolean; // default true (locks 1:1 native resolution + 100% quality)
   resizeEnabled: boolean; // default false

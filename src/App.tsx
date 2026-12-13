@@ -7,11 +7,15 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
+  Download,
   ExternalLink,
+  FileArchive,
+  FolderOutput,
   HelpCircle,
   Keyboard,
   Maximize2,
   Moon,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
@@ -29,18 +33,17 @@ import {
   createStoreZipArchive,
   formatOutputFilename,
   formatResolutionScopeLabel,
+  getExactResolutionKey,
   resolveCollisionFilename,
 } from './utils/watermarkEngine';
 import {
-  DEMO_STUDIO_SCENES,
-  createDefaultLogo,
-  createMediaItemFromDemoSpec,
   processSingleMediaItemToBlob,
   processUploadedMediaFile,
 } from './utils/canvasRenderer';
 import { Step1AddMedia } from './components/Step1AddMedia';
 import { Step2ConfigureWatermark } from './components/Step2ConfigureWatermark';
-import { Step3ProcessExport } from './components/Step3ProcessExport';
+import { FolderSaveProgressState, Step3ProcessExport } from './components/Step3ProcessExport';
+import { PrivacyPolicyModal } from './components/PrivacyPolicyModal';
 import {
   DEFAULT_SOUND_SETTINGS,
   SystemSoundSettings,
@@ -77,16 +80,27 @@ export default function App() {
 
   // 3-Step Wizard State
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
+  const [step2InitialScope, setStep2InitialScope] = useState<ResolutionTargetScope>('GLOBAL');
 
-  // Loaded Media Items (initialized with the 10-item Studio Sample Pack so all 10 Resolution Groups are immediately testable)
-  const [items, setItems] = useState<MediaItem[]>(() =>
-    DEMO_STUDIO_SCENES.map((spec, idx) => createMediaItemFromDemoSpec(spec, idx + 1))
-  );
-  const [selectedItemId, setSelectedItemId] = useState<string | null>(() => null);
+  // Loaded Media Items (starts completely clean with zero dummy data)
+  const [items, setItems] = useState<MediaItem[]>([]);
+  const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
 
-  // Watermark Logo State
-  const [logo, setLogo] = useState<WatermarkLogo | null>(() => createDefaultLogo('light'));
+  // Save-to-Folder Permission & Progress State
+  const [folderSaveProgress, setFolderSaveProgress] = useState<FolderSaveProgressState | null>(null);
+  const [folderPermissionModal, setFolderPermissionModal] = useState<{
+    open: boolean;
+    reason: string;
+    totalFiles: number;
+    downloading: boolean;
+    downloadedCount: number;
+    filenames: string[];
+  } | null>(null);
+  const folderDownloadCancelRef = useRef(false);
+
+  // Watermark Logo State (starts empty until the user uploads their own logo)
+  const [logo, setLogo] = useState<WatermarkLogo | null>(null);
 
   // Settings + 50-State Undo/Redo Stack
   const [history, setHistory] = useState<{
@@ -157,39 +171,41 @@ export default function App() {
     }
   }, [customPresets]);
 
-  // Recent Input & Output Folders (last 5 each)
+  // Recent Input & Output Folders (populated only from user-selected directories)
   const [recentInputFolders, setRecentInputFolders] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.RECENT_INPUT_FOLDERS);
-      return raw
-        ? JSON.parse(raw)
-        : [
-            'C:\\Users\\Studio\\Pictures\\Shoot_2026_10',
-            'C:\\Users\\Studio\\Videos\\Reels',
-            'D:\\RAW_Archives\\Wedding_Client_Batch',
-          ];
+      if (!raw) return [];
+      const parsed: string[] = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter(
+            (p) =>
+              !p.startsWith('C:\\Users\\Studio\\') && !p.startsWith('D:\\RAW_Archives\\')
+          )
+        : [];
     } catch {
-      return ['C:\\Users\\Studio\\Pictures\\Shoot_2026_10'];
+      return [];
     }
   });
 
   const [recentOutputFolders, setRecentOutputFolders] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.RECENT_OUTPUT_FOLDERS);
-      return raw
-        ? JSON.parse(raw)
-        : [
-            'C:\\Users\\Studio\\Exports\\Watermarked_Proofs',
-            'D:\\Client_Deliverables\\2026_10_Watermarked',
-            'C:\\Users\\Studio\\Desktop\\Quick_Export',
-          ];
+      if (!raw) return [];
+      const parsed: string[] = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter(
+            (p) =>
+              !p.startsWith('C:\\Users\\Studio\\') && !p.startsWith('D:\\Client_Deliverables\\')
+          )
+        : [];
     } catch {
-      return ['C:\\Users\\Studio\\Exports\\Watermarked_Proofs'];
+      return [];
     }
   });
 
   const [selectedOutputFolder, setSelectedOutputFolder] = useState<string>(
-    () => recentOutputFolders[0] || 'C:\\Users\\Studio\\Exports\\Watermarked_Proofs'
+    () => recentOutputFolders[0] || ''
   );
 
   // Batch Processing State
@@ -200,10 +216,11 @@ export default function App() {
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityLogEntry[]>([]);
 
-  // Desktop Features: System Tray & Notifications & Help Modal & System Sounds
+  // Desktop Features: System Tray & Notifications & Modals & System Sounds
   const [minimizedToTray, setMinimizedToTray] = useState(false);
   const [desktopNotification, setDesktopNotification] = useState<string | null>(null);
   const [showHelpModal, setShowHelpModal] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [soundSettings, setSoundSettings] = useState<SystemSoundSettings>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.SOUND_SETTINGS);
@@ -287,67 +304,6 @@ export default function App() {
     },
     [appendLog]
   );
-
-  const handleLoadStudioSamplePack = useCallback(() => {
-    const sampleItems = DEMO_STUDIO_SCENES.map((spec, idx) =>
-      createMediaItemFromDemoSpec(spec, idx + 1)
-    );
-    setItems(sampleItems);
-    setSelectedItemId(sampleItems[0]?.id || null);
-    appendLog('info', 'Loaded 10 Studio Sample media files across all Resolution Groups.');
-  }, [appendLog]);
-
-  const handleGenerateHighVolumeBatch = useCallback(
-    (count: number) => {
-      setItems((prev) => {
-        const available = Math.max(0, MAX_FILES_PER_SESSION - prev.length);
-        const toCreate = Math.min(count, available);
-        if (toCreate <= 0) return prev;
-
-        // Reuse thumbnails from existing scenes so 10,000 items use <50MB RAM
-        const baseThumbs = DEMO_STUDIO_SCENES.map((s) => ({
-          spec: s,
-          thumb:
-            prev.find((p) => p.demoSceneId === s.id)?.thumbnailUrl ||
-            createMediaItemFromDemoSpec(s, 0).thumbnailUrl,
-        }));
-
-        const generated: MediaItem[] = [];
-        for (let i = 0; i < toCreate; i++) {
-          const entry = baseThumbs[i % baseThumbs.length];
-          const num = prev.length + i + 1;
-          const baseItem = createMediaItemFromDemoSpec(entry.spec, num);
-          baseItem.name = `batch_${String(num).padStart(4, '0')}_${entry.spec.name}`;
-          baseItem.thumbnailUrl = entry.thumb;
-          generated.push(baseItem);
-        }
-        return [...prev, ...generated];
-      });
-      appendLog('info', `Added ${count} synthetic batch items into high-volume queue.`);
-    },
-    [appendLog]
-  );
-
-  const handleAddCorruptedSample = useCallback(() => {
-    const corruptSpec = {
-      id: 'scene_corrupted',
-      name: `corrupted_raw_sensor_${items.length + 1}.jpg`,
-      path: 'C:\\Users\\Studio\\Pictures\\Corrupted\\corrupted_raw_sensor.jpg',
-      mediaType: 'image' as const,
-      mimeType: 'image/jpeg',
-      rawWidth: 0,
-      rawHeight: 0,
-      sizeBytes: 0,
-      exif: {},
-      isCorrupted: true,
-      palette: ['#000000', '#000000', '#000000'] as [string, string, string],
-      subjectLabel: 'Corrupted 0-Byte File',
-    };
-    const item = createMediaItemFromDemoSpec(corruptSpec, items.length + 1);
-    item.errorMessage = 'Corrupted header or 0×0 dimensions';
-    setItems((prev) => [item, ...prev].slice(0, MAX_FILES_PER_SESSION));
-    appendLog('warning', `Added corrupted test file (${item.name}) to verify fault tolerance.`);
-  }, [items.length, appendLog]);
 
   const handleUploadLogo = useCallback(
     (file: File) => {
@@ -579,7 +535,9 @@ export default function App() {
               item.name,
               settings.output.format,
               itemIndex + 1,
-              item.mediaType === 'video'
+              item.mediaType === 'video',
+              undefined,
+              settings.output.videoFormat || 'original'
             );
             const finalName = resolveCollisionFilename(desiredName, usedFilenames);
             const durationMs = Math.max(4, Math.round(performance.now() - itemStart));
@@ -600,11 +558,12 @@ export default function App() {
               return copy;
             });
 
+            const extLabel = finalName.split('.').pop()?.toUpperCase() || '';
             appendLog(
               'success',
               item.mediaType === 'video'
-                ? `FFmpeg H.264 overlay & audio passthrough complete -> ${finalName}`
-                : `Encoded lossless watermark -> ${finalName}`,
+                ? `Watermarked video exported (${extLabel}) -> ${finalName}`
+                : `Watermarked image exported (${extLabel}) -> ${finalName}`,
               item.name,
               durationMs
             );
@@ -791,82 +750,49 @@ export default function App() {
     setTimeout(() => setDesktopNotification(null), 4000);
   }, [appendLog]);
 
-  const handleSaveToFolder = useCallback(async () => {
+  const handleConfigureResolutionScope = useCallback((scope: ResolutionTargetScope) => {
+    setStep2InitialScope(scope);
+    const current = itemsRef.current;
+    if (scope.startsWith('RES:')) {
+      const match = current.find(
+        (i) => !i.isCorrupted && getExactResolutionKey(i.width, i.height) === scope
+      );
+      if (match) setSelectedItemId(match.id);
+    } else if (scope !== 'GLOBAL') {
+      const match = current.find((i) => i.group === scope);
+      if (match) setSelectedItemId(match.id);
+    }
+    setActiveStep(2);
+  }, []);
+
+  const handleConfirmSequentialBatchDownload = useCallback(async () => {
     const doneItems = itemsRef.current.filter((it) => it.status === 'done' && it.outputBlob);
-    if (doneItems.length === 0) return;
-
-    // Check if the native File System Access API is available
-    if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
-      try {
-        const dirHandle = await (window as any).showDirectoryPicker({
-          id: 'localmark_save_output_folder',
-          mode: 'readwrite',
-        });
-
-        const targetFolder = dirHandle.name || selectedOutputFolder;
-        setRecentOutputFolders((prev) => {
-          const next = [
-            targetFolder,
-            ...prev.filter((f) => f !== targetFolder),
-          ].slice(0, 5);
-          localStorage.setItem(STORAGE_KEYS.RECENT_OUTPUT_FOLDERS, JSON.stringify(next));
-          return next;
-        });
-        setSelectedOutputFolder(targetFolder);
-
-        appendLog('info', `Saving ${doneItems.length} watermarked file(s) to folder "${targetFolder}"...`);
-
-        const usedNames = new Set<string>();
-        let savedCount = 0;
-
-        for (let i = 0; i < doneItems.length; i++) {
-          const item = doneItems[i];
-          if (!item.outputBlob) continue;
-          const desired = item.outputFilename || `${item.name}_watermarked.jpg`;
-          const safeName = resolveCollisionFilename(desired, usedNames);
-
-          const fileHandle = await dirHandle.getFileHandle(safeName, { create: true });
-          const writable = await fileHandle.createWritable();
-          await writable.write(item.outputBlob);
-          await writable.close();
-          savedCount++;
-        }
-
-        appendLog(
-          'success',
-          `Saved all ${savedCount} watermarked file(s) directly to local folder "${targetFolder}" with collision protection.`
-        );
-        setDesktopNotification(`Saved all ${savedCount} file(s) to folder "${targetFolder}"`);
-        setTimeout(() => setDesktopNotification(null), 4000);
-        return;
-      } catch (err: any) {
-        if (err?.name === 'AbortError') {
-          // User deliberately cancelled the folder dialog
-          appendLog('info', 'Folder selection cancelled by user.');
-          return;
-        }
-        console.warn('showDirectoryPicker failed or was blocked, falling back to batch download:', err);
-      }
+    if (doneItems.length === 0) {
+      setFolderPermissionModal(null);
+      return;
     }
 
-    // Fallback: If showDirectoryPicker is not supported or was blocked by sandbox,
-    // save/download ALL completed files sequentially with collision resolution
-    appendLog(
-      'info',
-      `Saving all ${doneItems.length} watermarked file(s) to ${selectedOutputFolder}...`
+    folderDownloadCancelRef.current = false;
+    setFolderPermissionModal((prev) =>
+      prev ? { ...prev, downloading: true, downloadedCount: 0 } : null
     );
-
-    setRecentOutputFolders((prev) => {
-      const next = [
-        selectedOutputFolder,
-        ...prev.filter((f) => f !== selectedOutputFolder),
-      ].slice(0, 5);
-      localStorage.setItem(STORAGE_KEYS.RECENT_OUTPUT_FOLDERS, JSON.stringify(next));
-      return next;
+    setFolderSaveProgress({
+      active: true,
+      current: 0,
+      total: doneItems.length,
+      folderName: 'Downloads',
     });
 
+    appendLog(
+      'info',
+      `Permission granted: starting sequential download of all ${doneItems.length} watermarked file(s)...`
+    );
+
     const usedNames = new Set<string>();
+    let savedCount = 0;
+
     for (let i = 0; i < doneItems.length; i++) {
+      if (folderDownloadCancelRef.current) break;
       const item = doneItems[i];
       if (!item.outputBlob) continue;
       const desired = item.outputFilename || `${item.name}_watermarked.jpg`;
@@ -876,25 +802,185 @@ export default function App() {
       const a = document.createElement('a');
       a.href = url;
       a.download = safeName;
+      a.rel = 'noopener';
+      a.style.display = 'none';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 20000);
+      // Keep object URL alive for 60s so slow disks / browser download prompts never lose the blob
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
 
-      // Stagger slightly between files so browser queue handles all downloads cleanly
-      if (i < doneItems.length - 1 && doneItems.length > 1) {
-        await new Promise((r) => setTimeout(r, 120));
+      savedCount++;
+      setFolderSaveProgress({
+        active: true,
+        current: savedCount,
+        total: doneItems.length,
+        folderName: 'Downloads',
+      });
+      setFolderPermissionModal((prev) =>
+        prev ? { ...prev, downloadedCount: savedCount } : null
+      );
+
+      // Paced 380ms spacing ensures Chrome/Edge triggers the "Download multiple files -> Allow" permission prompt reliably instead of dropping files after #1
+      if (i < doneItems.length - 1 && !folderDownloadCancelRef.current) {
+        await new Promise((r) => setTimeout(r, 380));
       }
     }
 
-    appendLog(
-      'success',
-      `Saved all ${doneItems.length} watermarked file(s) to ${selectedOutputFolder} with collision protection.`
+    setFolderSaveProgress(null);
+    setFolderPermissionModal(null);
+
+    if (folderDownloadCancelRef.current) {
+      appendLog(
+        'warning',
+        `Batch folder download paused/cancelled after ${savedCount} of ${doneItems.length} file(s).`
+      );
+      setDesktopNotification(`Saved ${savedCount} of ${doneItems.length} file(s) before cancelling.`);
+    } else {
+      appendLog(
+        'success',
+        `Triggered download for all ${savedCount} watermarked file(s) with collision protection.`
+      );
+      setDesktopNotification(`Saved all ${savedCount} watermarked file(s) to your Downloads folder.`);
+    }
+    setTimeout(() => setDesktopNotification(null), 5000);
+  }, [appendLog]);
+
+  const handleSaveToFolder = useCallback(async () => {
+    const doneItems = itemsRef.current.filter((it) => it.status === 'done' && it.outputBlob);
+    if (doneItems.length === 0) return;
+
+    let pickerFailureReason =
+      'Your browser does not support direct OS folder access (File System Access API).';
+
+    // Path 1: Native File System Access API (asks OS for folder + explicit readwrite permission to save ALL files directly)
+    if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
+      let dirHandle: any = null;
+      try {
+        dirHandle = await (window as any).showDirectoryPicker({
+          id: 'localmark_save_output_folder',
+          mode: 'readwrite',
+          startIn: 'downloads',
+        });
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          appendLog('info', 'Folder selection cancelled by user.');
+          return;
+        }
+        pickerFailureReason =
+          err?.name === 'SecurityError'
+            ? 'Direct folder picker is restricted inside embedded previews; grant multi-file download permission below or use instant ZIP.'
+            : `Direct folder picker unavailable (${err?.message || 'browser restriction'}).`;
+        console.warn('showDirectoryPicker could not open:', err);
+      }
+
+      if (dirHandle) {
+        try {
+          // Explicitly verify & request readwrite permission before writing all files
+          if (typeof dirHandle.queryPermission === 'function') {
+            let perm = await dirHandle.queryPermission({ mode: 'readwrite' });
+            if (perm !== 'granted' && typeof dirHandle.requestPermission === 'function') {
+              perm = await dirHandle.requestPermission({ mode: 'readwrite' });
+            }
+            if (perm !== 'granted') {
+              appendLog('warning', 'Write permission for the selected folder was denied.');
+              setDesktopNotification('Folder write permission denied — please click Allow to save all files.');
+              setTimeout(() => setDesktopNotification(null), 5000);
+              return;
+            }
+          }
+
+          const targetFolder = dirHandle.name || selectedOutputFolder;
+          setRecentOutputFolders((prev) => {
+            const next = [targetFolder, ...prev.filter((f) => f !== targetFolder)].slice(0, 5);
+            localStorage.setItem(STORAGE_KEYS.RECENT_OUTPUT_FOLDERS, JSON.stringify(next));
+            return next;
+          });
+          setSelectedOutputFolder(targetFolder);
+
+          setFolderSaveProgress({
+            active: true,
+            current: 0,
+            total: doneItems.length,
+            folderName: targetFolder,
+          });
+          appendLog(
+            'info',
+            `Write permission granted for "${targetFolder}". Saving all ${doneItems.length} watermarked file(s)...`
+          );
+
+          const usedNames = new Set<string>();
+          let savedCount = 0;
+          let failedWriteCount = 0;
+
+          for (let i = 0; i < doneItems.length; i++) {
+            const item = doneItems[i];
+            if (!item.outputBlob) continue;
+            const desired = item.outputFilename || `${item.name}_watermarked.jpg`;
+            const safeName = resolveCollisionFilename(desired, usedNames);
+
+            try {
+              const fileHandle = await dirHandle.getFileHandle(safeName, { create: true });
+              const writable = await fileHandle.createWritable();
+              await writable.write(item.outputBlob);
+              await writable.close();
+              savedCount++;
+            } catch (fileErr: any) {
+              failedWriteCount++;
+              appendLog(
+                'error',
+                `Failed writing "${safeName}" to folder: ${fileErr?.message || 'write error'}`,
+                item.name
+              );
+            }
+
+            setFolderSaveProgress({
+              active: true,
+              current: i + 1,
+              total: doneItems.length,
+              folderName: targetFolder,
+            });
+          }
+
+          setFolderSaveProgress(null);
+
+          if (failedWriteCount === 0) {
+            appendLog(
+              'success',
+              `Saved all ${savedCount} of ${doneItems.length} watermarked file(s) directly to "${targetFolder}".`
+            );
+            setDesktopNotification(`Saved all ${savedCount} file(s) to folder "${targetFolder}"`);
+          } else {
+            appendLog(
+              'warning',
+              `Saved ${savedCount} of ${doneItems.length} file(s) to "${targetFolder}" (${failedWriteCount} failed).`
+            );
+            setDesktopNotification(
+              `Saved ${savedCount}/${doneItems.length} file(s) to "${targetFolder}" (${failedWriteCount} failed)`
+            );
+          }
+          setTimeout(() => setDesktopNotification(null), 5000);
+          return;
+        } catch (err: any) {
+          setFolderSaveProgress(null);
+          appendLog('error', `Folder save error: ${err?.message || 'Permission or disk error'}`);
+          pickerFailureReason = `Folder write interrupted (${err?.message || 'unknown error'}).`;
+        }
+      }
+    }
+
+    // Path 2: Explicit Permission Modal before downloading all N files sequentially (never silently drop after 1 file!)
+    const previewNames = doneItems.map(
+      (it) => it.outputFilename || `${it.name}_watermarked.jpg`
     );
-    setDesktopNotification(
-      `Saved all ${doneItems.length} file(s) to ${selectedOutputFolder}`
-    );
-    setTimeout(() => setDesktopNotification(null), 4000);
+    setFolderPermissionModal({
+      open: true,
+      reason: pickerFailureReason,
+      totalFiles: doneItems.length,
+      downloading: false,
+      downloadedCount: 0,
+      filenames: previewNames,
+    });
   }, [selectedOutputFolder, appendLog]);
 
   const handleResetAll = useCallback(() => {
@@ -942,7 +1028,9 @@ export default function App() {
         e.preventDefault();
         handleTogglePause();
       } else if (e.key === 'Escape') {
-        if (showHelpModal) {
+        if (showPrivacyModal) {
+          setShowPrivacyModal(false);
+        } else if (showHelpModal) {
           setShowHelpModal(false);
         } else if (isProcessing) {
           handleCancelProcessing();
@@ -956,6 +1044,7 @@ export default function App() {
     activeStep,
     isProcessing,
     showHelpModal,
+    showPrivacyModal,
     customPresets.length,
     handleUndo,
     handleRedo,
@@ -1029,6 +1118,13 @@ export default function App() {
             className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Shortcuts
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowPrivacyModal(true)}
+            className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Privacy Policy
           </button>
         </nav>
 
@@ -1125,17 +1221,14 @@ export default function App() {
             recentInputFolders={recentInputFolders}
             isLoadingFiles={isLoadingFiles}
             onAddFiles={handleAddFiles}
-            onLoadStudioSamplePack={handleLoadStudioSamplePack}
-            onGenerateHighVolumeBatch={handleGenerateHighVolumeBatch}
-            onAddCorruptedSample={handleAddCorruptedSample}
             onUploadLogo={handleUploadLogo}
-            onSelectDefaultLogo={(variant) => setLogo(createDefaultLogo(variant))}
             onRemoveLogo={() => setLogo(null)}
             onRemoveItem={(id) => setItems((prev) => prev.filter((i) => i.id !== id))}
             onClearAll={() => {
               setItems([]);
               setSelectedItemId(null);
             }}
+            onConfigureResolutionScope={handleConfigureResolutionScope}
             onNextStep={() => setActiveStep(2)}
           />
         )}
@@ -1163,6 +1256,7 @@ export default function App() {
             onImportPresetsJson={(imported) =>
               setCustomPresets((prev) => [...imported, ...prev])
             }
+            initialScope={step2InitialScope}
             onPrevStep={() => setActiveStep(1)}
             onNextStep={() => setActiveStep(3)}
           />
@@ -1181,6 +1275,7 @@ export default function App() {
             recentOutputFolders={recentOutputFolders}
             selectedOutputFolder={selectedOutputFolder}
             onSelectOutputFolder={setSelectedOutputFolder}
+            onUpdateOutputSettings={handleUpdateOutputSettings}
             onStartProcessing={() => runBatchQueue()}
             onTogglePause={handleTogglePause}
             onCancelProcessing={handleCancelProcessing}
@@ -1189,6 +1284,7 @@ export default function App() {
             onDownloadSingleItem={handleDownloadSingleItem}
             onRemoveItem={(id) => setItems((prev) => prev.filter((i) => i.id !== id))}
             onSaveToFolder={handleSaveToFolder}
+            folderSaveProgress={folderSaveProgress}
             onDownloadZip={handleDownloadZip}
             onClearActivityLog={() => setActivityLog([])}
             onMinimizeToTray={() => setMinimizedToTray(true)}
@@ -1208,10 +1304,19 @@ export default function App() {
         }`}
       >
         <div className="max-w-[1400px] w-full mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex items-center gap-2 font-mono">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 font-mono">
             <span className="font-semibold text-slate-700 dark:text-slate-300">LocalMark Desktop</span>
             <span aria-hidden="true">·</span>
             <span>100% Offline Bulk Watermarking Studio</span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setShowPrivacyModal(true)}
+              className="inline-flex items-center gap-1 font-sans font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+              <span>Privacy Policy</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1351,6 +1456,139 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* Permission Modal for Multi-File Save to Folder Fallback */}
+      {folderPermissionModal?.open && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="folder-perm-modal-title"
+          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0f1624] p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-indigo-500" />
+                <h2 id="folder-perm-modal-title" className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Permission Required: Save All {folderPermissionModal.totalFiles} Files
+                </h2>
+              </div>
+              {!folderPermissionModal.downloading && (
+                <button
+                  type="button"
+                  onClick={() => setFolderPermissionModal(null)}
+                  aria-label="Close save permission dialog"
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
+              <p>{folderPermissionModal.reason}</p>
+              <p className="p-3 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-indigo-800 dark:text-indigo-200">
+                <strong>Important:</strong> Click <strong>Allow & Download All {folderPermissionModal.totalFiles} Files</strong> below. When your browser asks permission to <strong>&ldquo;Download multiple files&rdquo;</strong> in the address bar, click <strong>Allow</strong> so every single file is saved instead of only 1.
+              </p>
+            </div>
+
+            {/* Preview of files queued to save */}
+            <div className="max-h-32 overflow-y-auto custom-scrollbar-thin rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-2.5 space-y-1 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+              {folderPermissionModal.filenames.slice(0, 30).map((fn, idx) => (
+                <div key={`${fn}_${idx}`} className="flex items-center justify-between gap-2">
+                  <span className="break-all">
+                    {idx + 1}. {fn}
+                  </span>
+                  {folderPermissionModal.downloading && idx < folderPermissionModal.downloadedCount && (
+                    <span className="text-emerald-500 shrink-0">Saved ✓</span>
+                  )}
+                </div>
+              ))}
+              {folderPermissionModal.filenames.length > 30 && (
+                <div className="text-slate-400">
+                  + {folderPermissionModal.filenames.length - 30} more files…
+                </div>
+              )}
+            </div>
+
+            {folderPermissionModal.downloading && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-mono">
+                  <span>
+                    Saving file {folderPermissionModal.downloadedCount} of{' '}
+                    {folderPermissionModal.totalFiles}…
+                  </span>
+                  <span>
+                    {Math.round(
+                      (folderPermissionModal.downloadedCount /
+                        Math.max(1, folderPermissionModal.totalFiles)) *
+                        100
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    style={{
+                      width: `${Math.round(
+                        (folderPermissionModal.downloadedCount /
+                          Math.max(1, folderPermissionModal.totalFiles)) *
+                          100
+                      )}%`,
+                    }}
+                    className="h-full bg-indigo-600 transition-all duration-200"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              {folderPermissionModal.downloading ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    folderDownloadCancelRef.current = true;
+                  }}
+                  className="px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+                >
+                  Cancel Remaining Downloads
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setFolderPermissionModal(null)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFolderPermissionModal(null);
+                      handleDownloadZip();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <FileArchive className="w-3.5 h-3.5" />
+                    <span>Save All as Single ZIP</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmSequentialBatchDownload}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Allow &amp; Download All {folderPermissionModal.totalFiles} Files</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Privacy Policy Modal */}
+      <PrivacyPolicyModal open={showPrivacyModal} onClose={() => setShowPrivacyModal(false)} />
     </div>
   );
 }

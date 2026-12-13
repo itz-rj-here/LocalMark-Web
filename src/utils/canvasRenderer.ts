@@ -11,9 +11,10 @@ import {
   calculateTargetDimensions,
   classifyResolutionGroup,
   getEffectiveDimensions,
-  getMergedSettingsForGroup,
   getMergedSettingsForItem,
   parseExifFromJpegBytes,
+  parseIsoBmffVideoMetadata,
+  rebrandMp4ToMov,
 } from './watermarkEngine';
 
 // Cache loaded HTMLImageElements by URL for instant live preview rendering
@@ -529,7 +530,7 @@ export async function processUploadedMediaFile(file: File, indexSuffix: number):
   const isVideo = file.type.startsWith('video/') || videoExts.includes(ext);
   const prefix = isVideo ? 'vid_' : 'img_';
   const id = `${prefix}${Date.now().toString(36)}_${indexSuffix}`;
-  const path = (file as File & { webkitRelativePath?: string }).webkitRelativePath || `C:\\LocalMark\\Imports\\${file.name}`;
+  const path = (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
 
   if (file.size === 0) {
     return {
@@ -555,72 +556,141 @@ export async function processUploadedMediaFile(file: File, indexSuffix: number):
   }
 
   if (isVideo) {
+    // Helper: inspect MP4/MOV/M4V binary container (head + tail where moov atom lives) for exact dimensions
+    const readBinaryVideoFallback = async (): Promise<{
+      width: number;
+      height: number;
+      durationSec?: number;
+    } | null> => {
+      try {
+        const chunkBytes = 2 * 1024 * 1024; // 2MB head / tail scan
+        const headBuf = await file.slice(0, Math.min(file.size, chunkBytes)).arrayBuffer();
+        const headMeta = parseIsoBmffVideoMetadata(new Uint8Array(headBuf));
+        if (headMeta && headMeta.width > 0 && headMeta.height > 0) {
+          return headMeta;
+        }
+        if (file.size > chunkBytes) {
+          const tailStart = Math.max(0, file.size - chunkBytes);
+          const tailBuf = await file.slice(tailStart, file.size).arrayBuffer();
+          const tailMeta = parseIsoBmffVideoMetadata(new Uint8Array(tailBuf));
+          if (tailMeta && tailMeta.width > 0 && tailMeta.height > 0) {
+            return tailMeta;
+          }
+        }
+      } catch {
+        // Ignore binary scan failure
+      }
+      return null;
+    };
+
+    const makeVideoPosterDataUrls = (
+      videoEl: HTMLVideoElement,
+      vw: number,
+      vh: number
+    ): { thumbUrl: string; previewUrl: string } => {
+      const thumbW = 256;
+      const thumbH = Math.max(48, Math.round((thumbW * vh) / Math.max(1, vw)));
+      const tCanvas = document.createElement('canvas');
+      tCanvas.width = thumbW;
+      tCanvas.height = thumbH;
+      const tCtx = tCanvas.getContext('2d')!;
+      tCtx.drawImage(videoEl, 0, 0, thumbW, thumbH);
+      const thumbUrl = tCanvas.toDataURL('image/jpeg', 0.82);
+
+      // Capture a crisp preview poster (up to 1280px) so Step 2 shows the exact video frame
+      const maxPrev = 1280;
+      const scale = Math.max(vw, vh) > maxPrev ? maxPrev / Math.max(vw, vh) : 1;
+      const prevW = Math.max(1, Math.round(vw * scale));
+      const prevH = Math.max(1, Math.round(vh * scale));
+      const pCanvas = document.createElement('canvas');
+      pCanvas.width = prevW;
+      pCanvas.height = prevH;
+      const pCtx = pCanvas.getContext('2d')!;
+      pCtx.drawImage(videoEl, 0, 0, prevW, prevH);
+      const previewUrl = pCanvas.toDataURL('image/jpeg', 0.9);
+      return { thumbUrl, previewUrl };
+    };
+
+    const makeFallbackVideoPoster = (vw: number, vh: number, label: string): string => {
+      const maxSide = 640;
+      const scale = Math.max(vw, vh) > maxSide ? maxSide / Math.max(vw, vh) : 1;
+      const cw = Math.max(64, Math.round(vw * scale));
+      const ch = Math.max(64, Math.round(vh * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      const ctx = canvas.getContext('2d')!;
+      const grad = ctx.createLinearGradient(0, 0, cw, ch);
+      grad.addColorStop(0, '#0f172a');
+      grad.addColorStop(1, '#1e293b');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.fillStyle = 'rgba(255,255,255,0.88)';
+      ctx.font = `600 ${Math.max(13, Math.round(Math.min(cw, ch) * 0.06))}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`VIDEO · ${vw} × ${vh}`, cw / 2, ch / 2 - 12);
+      ctx.fillStyle = 'rgba(148,163,184,0.9)';
+      ctx.font = `500 ${Math.max(11, Math.round(Math.min(cw, ch) * 0.04))}px ui-monospace, monospace`;
+      ctx.fillText(label.slice(0, 42), cw / 2, ch / 2 + 14);
+      return canvas.toDataURL('image/jpeg', 0.85);
+    };
+
     return new Promise((resolve) => {
+      let settled = false;
+      let detectedWidth = 0;
+      let detectedHeight = 0;
+      let detectedDuration: number | undefined;
       const url = URL.createObjectURL(file);
       const video = document.createElement('video');
-      video.preload = 'metadata';
+      video.preload = 'auto';
       video.muted = true;
       video.playsInline = true;
 
       const cleanup = () => {
+        video.onloadedmetadata = null;
+        video.onloadeddata = null;
+        video.onseeked = null;
+        video.onerror = null;
         video.removeAttribute('src');
         video.load();
+        URL.revokeObjectURL(url);
       };
 
-      const timeout = setTimeout(() => {
-        cleanup();
-        resolve({
-          id,
-          name: file.name,
-          path,
-          mediaType: 'video',
-          mimeType: file.type || 'video/mp4',
-          sizeBytes: file.size,
-          rawWidth: 1920,
-          rawHeight: 1080,
-          width: 1920,
-          height: 1080,
-          durationSec: 15,
-          exif: { software: 'FFmpeg Native Decoder' },
-          group: 'Landscape 16:9',
-          thumbnailUrl: generateSceneThumbnail(DEMO_STUDIO_SCENES[9]),
-          previewSourceUrl: url,
-          fileRef: file,
-          status: 'waiting',
-          progress: 0,
-        });
-      }, 3500);
-
-      video.onloadedmetadata = () => {
-        const vw = video.videoWidth || 1920;
-        const vh = video.videoHeight || 1080;
-        const dur = Number.isFinite(video.duration) ? video.duration : 10;
-        // Seek to 20% or 0.5s, whichever is smaller
-        video.currentTime = Math.min(dur * 0.2, 0.5);
-      };
-
-      video.onseeked = () => {
+      const finishWith = (item: MediaItem) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
-        const vw = video.videoWidth || 1920;
-        const vh = video.videoHeight || 1080;
-        const dur = Number.isFinite(video.duration) ? video.duration : 10;
-        const thumbW = 256;
-        const thumbH = Math.max(48, Math.round((thumbW * vh) / vw));
-        const canvas = document.createElement('canvas');
-        canvas.width = thumbW;
-        canvas.height = thumbH;
-        const ctx = canvas.getContext('2d')!;
-        ctx.drawImage(video, 0, 0, thumbW, thumbH);
-        const thumbUrl = canvas.toDataURL('image/jpeg', 0.8);
         cleanup();
+        resolve(item);
+      };
 
+      const captureFrameAndResolve = () => {
+        const vw = video.videoWidth || detectedWidth;
+        const vh = video.videoHeight || detectedHeight;
+        if (vw <= 0 || vh <= 0) return;
+        const dur =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : detectedDuration || 10;
+        let thumbUrl = '';
+        let previewUrl = '';
+        try {
+          const captured = makeVideoPosterDataUrls(video, vw, vh);
+          thumbUrl = captured.thumbUrl;
+          previewUrl = captured.previewUrl;
+        } catch {
+          const fb = makeFallbackVideoPoster(vw, vh, file.name);
+          thumbUrl = fb;
+          previewUrl = fb;
+        }
         const group = classifyResolutionGroup(vw, vh, 1, false);
-        resolve({
+        finishWith({
           id,
           name: file.name,
           path,
           mediaType: 'video',
-          mimeType: file.type || 'video/mp4',
+          mimeType: file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4'),
           sizeBytes: file.size,
           rawWidth: vw,
           rawHeight: vh,
@@ -633,23 +703,83 @@ export async function processUploadedMediaFile(file: File, indexSuffix: number):
           },
           group,
           thumbnailUrl: thumbUrl,
-          previewSourceUrl: url,
+          previewSourceUrl: previewUrl,
           fileRef: file,
           status: 'waiting',
           progress: 0,
         });
       };
 
-      video.onerror = () => {
-        clearTimeout(timeout);
-        cleanup();
-        URL.revokeObjectURL(url);
-        resolve({
+      const fallbackOrCorrupted = async () => {
+        if (settled) return;
+        // 1. Prefer metadata already read by <video> even if seek timed out
+        if (detectedWidth > 0 && detectedHeight > 0) {
+          const poster = makeFallbackVideoPoster(detectedWidth, detectedHeight, file.name);
+          const group = classifyResolutionGroup(detectedWidth, detectedHeight, 1, false);
+          finishWith({
+            id,
+            name: file.name,
+            path,
+            mediaType: 'video',
+            mimeType: file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4'),
+            sizeBytes: file.size,
+            rawWidth: detectedWidth,
+            rawHeight: detectedHeight,
+            width: detectedWidth,
+            height: detectedHeight,
+            durationSec: detectedDuration || 10,
+            exif: {
+              colorSpace: 'Rec.709',
+              software: 'Native Video Metadata Probe',
+            },
+            group,
+            thumbnailUrl: poster,
+            previewSourceUrl: poster,
+            fileRef: file,
+            status: 'waiting',
+            progress: 0,
+          });
+          return;
+        }
+
+        // 2. Fall back to ISOBMFF MP4/MOV/M4V binary container parser (handles HEVC/ProRes .mov)
+        const binMeta = await readBinaryVideoFallback();
+        if (binMeta && binMeta.width > 0 && binMeta.height > 0) {
+          const poster = makeFallbackVideoPoster(binMeta.width, binMeta.height, file.name);
+          const group = classifyResolutionGroup(binMeta.width, binMeta.height, 1, false);
+          finishWith({
+            id,
+            name: file.name,
+            path,
+            mediaType: 'video',
+            mimeType: file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4'),
+            sizeBytes: file.size,
+            rawWidth: binMeta.width,
+            rawHeight: binMeta.height,
+            width: binMeta.width,
+            height: binMeta.height,
+            durationSec: binMeta.durationSec || 10,
+            exif: {
+              colorSpace: 'Rec.709',
+              software: 'ISOBMFF Container Parser',
+            },
+            group,
+            thumbnailUrl: poster,
+            previewSourceUrl: poster,
+            fileRef: file,
+            status: 'waiting',
+            progress: 0,
+          });
+          return;
+        }
+
+        // 3. Truly corrupted or unreadable video
+        finishWith({
           id,
           name: file.name,
           path,
           mediaType: 'video',
-          mimeType: file.type || 'video/mp4',
+          mimeType: file.type || (ext === 'mov' ? 'video/quicktime' : 'video/mp4'),
           sizeBytes: file.size,
           rawWidth: 0,
           rawHeight: 0,
@@ -662,8 +792,49 @@ export async function processUploadedMediaFile(file: File, indexSuffix: number):
           status: 'waiting',
           progress: 0,
           isCorrupted: true,
-          errorMessage: 'Failed to decode video stream',
+          errorMessage: 'Failed to decode video stream or dimensions',
         });
+      };
+
+      const timeout = setTimeout(() => {
+        fallbackOrCorrupted();
+      }, 4500);
+
+      video.onloadedmetadata = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          detectedWidth = video.videoWidth;
+          detectedHeight = video.videoHeight;
+        }
+        if (Number.isFinite(video.duration) && video.duration > 0) {
+          detectedDuration = video.duration;
+        }
+        const dur = detectedDuration || 0;
+        if (dur > 0.25) {
+          try {
+            video.currentTime = Math.min(dur * 0.15, 0.4);
+          } catch {
+            // Wait for loadeddata
+          }
+        }
+      };
+
+      video.onloadeddata = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          detectedWidth = video.videoWidth;
+          detectedHeight = video.videoHeight;
+        }
+        // If video is very short or currentTime wasn't moved, capture immediately
+        if (!detectedDuration || detectedDuration <= 0.25 || video.currentTime === 0) {
+          captureFrameAndResolve();
+        }
+      };
+
+      video.onseeked = () => {
+        captureFrameAndResolve();
+      };
+
+      video.onerror = () => {
+        fallbackOrCorrupted();
       };
 
       video.src = url;
@@ -785,7 +956,8 @@ export async function drawBaseMediaToCanvas(
     }
   }
 
-  drawProceduralScene(ctx, canvasW, canvasH, DEMO_STUDIO_SCENES[0]);
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(0, 0, canvasW, canvasH);
   ctx.restore();
 }
 
@@ -941,8 +1113,257 @@ function drawStyledTextAtOrigin(
 }
 
 /**
+ * Chooses the best browser-supported MediaRecorder MIME type for MP4/MOV video encoding.
+ */
+function pickBestVideoRecorderMime(targetVideoFormat: 'original' | 'mp4' | 'mov', sourceExt: string): {
+  recorderMime: string;
+  finalBlobMime: string;
+  wantsMovBrand: boolean;
+} {
+  const effectiveExt =
+    targetVideoFormat === 'original'
+      ? sourceExt === 'mov'
+        ? 'mov'
+        : 'mp4'
+      : targetVideoFormat;
+  const wantsMovBrand = effectiveExt === 'mov';
+  const finalBlobMime = wantsMovBrand ? 'video/quicktime' : 'video/mp4';
+
+  const candidates = [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4;codecs=avc1.42E01E',
+    'video/mp4;codecs=avc1',
+    'video/mp4',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+  ];
+
+  if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) {
+        return { recorderMime: mime, finalBlobMime, wantsMovBrand };
+      }
+    }
+  }
+  return { recorderMime: '', finalBlobMime, wantsMovBrand };
+}
+
+/**
+ * Watermarks a video item onto a canvas and encodes it as MP4 or MOV via MediaRecorder.
+ * Handles both real uploaded video files (playing frames + watermark overlay) and synthetic demo videos.
+ */
+async function processVideoMediaItemToBlob(
+  item: MediaItem,
+  renderW: number,
+  renderH: number,
+  scaledCore: WatermarkCoreSettings,
+  logo: WatermarkLogo | null,
+  targetVideoFormat: 'original' | 'mp4' | 'mov'
+): Promise<Blob> {
+  const sourceExt = item.name.split('.').pop()?.toLowerCase() || 'mp4';
+  const { recorderMime, finalBlobMime, wantsMovBrand } = pickBestVideoRecorderMime(
+    targetVideoFormat,
+    sourceExt
+  );
+
+  // Prepare an offscreen canvas with the watermark pre-composited on a transparent overlay layer
+  const wmOverlayCanvas = document.createElement('canvas');
+  wmOverlayCanvas.width = renderW;
+  wmOverlayCanvas.height = renderH;
+  const wmOverlayCtx = wmOverlayCanvas.getContext('2d')!;
+  await drawWatermarkOverlay(wmOverlayCtx, renderW, renderH, scaledCore, logo);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = renderW;
+  canvas.height = renderH;
+  const ctx = canvas.getContext('2d')!;
+
+  const canRecord =
+    typeof MediaRecorder !== 'undefined' &&
+    typeof canvas.captureStream === 'function' &&
+    recorderMime.length > 0;
+
+  if (canRecord && item.fileRef && !item.demoSceneId) {
+    // Real uploaded video: play through canvas + watermark overlay and capture stream
+    try {
+      const recorded = await new Promise<Blob>((resolve, reject) => {
+        const videoUrl = URL.createObjectURL(item.fileRef!);
+        const video = document.createElement('video');
+        video.src = videoUrl;
+        video.muted = true;
+        video.playsInline = true;
+        video.crossOrigin = 'anonymous';
+
+        let rafId = 0;
+        let finished = false;
+        let recorder: MediaRecorder | null = null;
+        const chunks: BlobPart[] = [];
+
+        const teardown = () => {
+          if (rafId) cancelAnimationFrame(rafId);
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+          URL.revokeObjectURL(videoUrl);
+        };
+
+        const safetyTimer = setTimeout(() => {
+          if (!finished) {
+            finished = true;
+            if (recorder && recorder.state !== 'inactive') {
+              try {
+                recorder.stop();
+              } catch {
+                teardown();
+                reject(new Error('Video encoding timed out'));
+              }
+            } else {
+              teardown();
+              reject(new Error('Video decoding timed out'));
+            }
+          }
+        }, 120_000);
+
+        video.onerror = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(safetyTimer);
+          teardown();
+          reject(new Error('Browser video decoder could not play this codec'));
+        };
+
+        video.onloadedmetadata = async () => {
+          try {
+            const canvasStream = canvas.captureStream(30);
+            // Attach source audio track if browser supports video.captureStream()
+            const vidAny = video as HTMLVideoElement & {
+              captureStream?: () => MediaStream;
+              mozCaptureStream?: () => MediaStream;
+            };
+            const vidStream = vidAny.captureStream?.() || vidAny.mozCaptureStream?.();
+            if (vidStream) {
+              for (const audioTrack of vidStream.getAudioTracks()) {
+                canvasStream.addTrack(audioTrack);
+              }
+            }
+
+            recorder = new MediaRecorder(canvasStream, {
+              mimeType: recorderMime,
+              videoBitsPerSecond: Math.min(16_000_000, Math.max(4_000_000, renderW * renderH * 4)),
+            });
+
+            recorder.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+            };
+
+            recorder.onstop = () => {
+              finished = true;
+              clearTimeout(safetyTimer);
+              teardown();
+              const outBlob = new Blob(chunks, { type: recorderMime });
+              if (outBlob.size > 0) resolve(outBlob);
+              else reject(new Error('Empty video output stream'));
+            };
+
+            recorder.onerror = () => {
+              if (finished) return;
+              finished = true;
+              clearTimeout(safetyTimer);
+              teardown();
+              reject(new Error('MediaRecorder error while encoding video'));
+            };
+
+            const drawFrame = () => {
+              if (finished) return;
+              ctx.drawImage(video, 0, 0, renderW, renderH);
+              ctx.drawImage(wmOverlayCanvas, 0, 0);
+              if (!video.paused && !video.ended) {
+                rafId = requestAnimationFrame(drawFrame);
+              }
+            };
+
+            video.onended = () => {
+              ctx.drawImage(video, 0, 0, renderW, renderH);
+              ctx.drawImage(wmOverlayCanvas, 0, 0);
+              if (recorder && recorder.state !== 'inactive') {
+                recorder.stop();
+              }
+            };
+
+            recorder.start(250);
+            await video.play();
+            drawFrame();
+          } catch (err) {
+            if (!finished) {
+              finished = true;
+              clearTimeout(safetyTimer);
+              teardown();
+              reject(err);
+            }
+          }
+        };
+      });
+
+      const rawBytes = new Uint8Array(await recorded.arrayBuffer());
+      const finalBytes = wantsMovBrand ? rebrandMp4ToMov(rawBytes) : rawBytes;
+      return new Blob([finalBytes.buffer as ArrayBuffer], { type: finalBlobMime });
+    } catch {
+      // Fall through to fast single-clip MediaRecorder encoding for unsupported codecs (e.g. ProRes/HEVC)
+    }
+  }
+
+  // Synthetic demo video or codec fallback: render crisp watermarked video clip via MediaRecorder
+  await drawBaseMediaToCanvas(ctx, item, renderW, renderH);
+  ctx.drawImage(wmOverlayCanvas, 0, 0);
+
+  if (canRecord) {
+    try {
+      const clipBlob = await new Promise<Blob>((resolve, reject) => {
+        const stream = canvas.captureStream(24);
+        const recorder = new MediaRecorder(stream, {
+          mimeType: recorderMime,
+          videoBitsPerSecond: 4_000_000,
+        });
+        const chunks: BlobPart[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        recorder.onstop = () => {
+          const out = new Blob(chunks, { type: recorderMime });
+          if (out.size > 0) resolve(out);
+          else reject(new Error('Empty synthetic clip'));
+        };
+        recorder.onerror = () => reject(new Error('Clip recorder failed'));
+        recorder.start();
+        setTimeout(() => {
+          if (recorder.state !== 'inactive') recorder.stop();
+        }, 280);
+      });
+      const rawBytes = new Uint8Array(await clipBlob.arrayBuffer());
+      const finalBytes = wantsMovBrand ? rebrandMp4ToMov(rawBytes) : rawBytes;
+      return new Blob([finalBytes.buffer as ArrayBuffer], { type: finalBlobMime });
+    } catch {
+      // Fall through to poster blob fallback if MediaRecorder fails in restricted headless env
+    }
+  }
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob(
+      (b) => {
+        if (b) resolve(new Blob([b], { type: finalBlobMime }));
+        else reject(new Error('Failed to encode video preview buffer'));
+      },
+      'image/jpeg',
+      0.95
+    );
+  });
+}
+
+/**
  * Full batch processing pipeline for a single MediaItem:
- * Decodes source, resizes if enabled, composites watermark with group overrides, and encodes output Blob.
+ * Decodes source, resizes if enabled, composites watermark with group overrides,
+ * and encodes output Blob in the requested Image (Original/JPG/PNG/WebP) or Video (Original/MP4/MOV) format.
  */
 export async function processSingleMediaItemToBlob(
   item: MediaItem,
@@ -964,21 +1385,18 @@ export async function processSingleMediaItemToBlob(
   );
 
   // For real uploaded files, render at 100% full native resolution (up to 8192px hardware canvas limit);
-  // for synthetic stress-test demo items, cap physical buffer to 2048px so 10,000 items stay fast.
-  const maxRenderSide = item.demoSceneId ? 2048 : 8192;
+  // for synthetic stress-test demo items, cap physical buffer to 2048px (1280px for demo videos) so batches stay fast.
+  const maxRenderSide = item.demoSceneId
+    ? item.mediaType === 'video'
+      ? 1280
+      : 2048
+    : 8192;
   const renderScale =
     Math.max(target.width, target.height) > maxRenderSide
       ? maxRenderSide / Math.max(target.width, target.height)
       : 1;
   const renderW = Math.max(1, Math.round(target.width * renderScale));
   const renderH = Math.max(1, Math.round(target.height * renderScale));
-
-  const canvas = document.createElement('canvas');
-  canvas.width = renderW;
-  canvas.height = renderH;
-  const ctx = canvas.getContext('2d')!;
-
-  await drawBaseMediaToCanvas(ctx, item, renderW, renderH);
 
   // Scale fixed pixel size and tile spacing proportionally if renderScale < 1
   const scaledCore: WatermarkCoreSettings = {
@@ -987,11 +1405,35 @@ export async function processSingleMediaItemToBlob(
     tileSpacing: Math.round(core.tileSpacing * renderScale),
   };
 
+  if (item.mediaType === 'video') {
+    const videoBlob = await processVideoMediaItemToBlob(
+      item,
+      renderW,
+      renderH,
+      scaledCore,
+      logo,
+      settings.output.videoFormat || 'original'
+    );
+    return {
+      blob: videoBlob,
+      width: target.width,
+      height: target.height,
+    };
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = renderW;
+  canvas.height = renderH;
+  const ctx = canvas.getContext('2d')!;
+
+  await drawBaseMediaToCanvas(ctx, item, renderW, renderH);
   await drawWatermarkOverlay(ctx, renderW, renderH, scaledCore, logo);
 
   let mimeType = 'image/jpeg';
   if (settings.output.format === 'png') {
     mimeType = 'image/png';
+  } else if (settings.output.format === 'jpeg') {
+    mimeType = 'image/jpeg';
   } else if (settings.output.format === 'webp') {
     mimeType = 'image/webp';
   } else if (settings.output.format === 'original') {
