@@ -151,7 +151,7 @@ body .sk-widget-iframe-container {
   overflow-x: hidden !important;
   background: #ffffff !important;
   border: 1px solid rgba(203, 213, 225, 0.9) !important;
-  border-radius: 16px !important;
+  border-radius: 24px !important;
   box-shadow: 0 18px 46px rgba(15, 23, 42, 0.18) !important;
   transition: opacity 0.25s ease, transform 0.25s ease, background-color 0.2s ease, border-color 0.2s ease !important;
 }
@@ -169,7 +169,7 @@ body .sk-widget-iframe-container::-webkit-scrollbar-button {
 body .sk-widget-iframe-container::-webkit-scrollbar-track {
   background: var(--sb-track) !important;
   border-radius: 9999px !important;
-  margin: 8px 0 !important;
+  margin: 12px 0 !important;
 }
 
 body .sk-widget-iframe-container::-webkit-scrollbar-thumb {
@@ -185,20 +185,69 @@ body .sk-widget-iframe-container::-webkit-scrollbar-thumb:hover {
 
 html.dark body .sk-widget-iframe-container {
   background: #0f1624 !important;
-  border: 1px solid rgba(51, 65, 85, 0.9) !important;
-  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65) !important;
+  border: 1px solid rgba(51, 65, 85, 0.95) !important;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.7) !important;
+}
+
+/* Scroll-locked stage so dark-mode GPU blend layers & circular avatar/status cutouts stay pinned 1:1 with the iframe */
+.sk-widget-iframe-stage {
+  position: relative;
+  width: 100%;
+  height: 716px;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 23px;
 }
 
 /* Match SupportKori's natural content height (713px in BDT) so there is zero empty gap above the Support CTA button,
-   and keep true original colors for the profile photo and vibrant yellow Support button */
+   and force light internal color-scheme so any internal USD-mode scrollbar blends cleanly into dark slate */
 body .sk-widget-iframe {
   display: block !important;
   width: 100% !important;
   height: 716px !important;
   border: none !important;
-  border-radius: 14px !important;
+  border-radius: 23px !important;
   background: #ffffff !important;
+  color-scheme: light !important;
   filter: none !important;
+}
+
+/* Hardware-composited dark-mode blend layers (hidden in Light Mode; pointer-events: none so all clicks pass straight through) */
+.sk-dark-blend-invert,
+.sk-dark-blend-tint {
+  display: none;
+  position: absolute;
+  inset: 0;
+  border-radius: 23px;
+  pointer-events: none;
+}
+
+html.dark .sk-dark-blend-invert {
+  display: block;
+  z-index: 10;
+  background: #ffffff;
+  mix-blend-mode: difference;
+}
+
+html.dark .sk-dark-blend-tint {
+  display: block;
+  z-index: 11;
+  background: #0f1624;
+  mix-blend-mode: screen;
+}
+
+/* Once the SupportKori iframe loads, punch subpixel-antialiased cutouts over the 64x64 avatar & 12x12 green status dot
+   so both render in 100% true original color with zero white fringe */
+html.dark .sk-widget-iframe-stage.sk-iframe-loaded .sk-dark-blend-invert,
+html.dark .sk-widget-iframe-stage.sk-iframe-loaded .sk-dark-blend-tint {
+  -webkit-mask-image:
+    radial-gradient(circle 31.25px at 50% 68px, transparent 96.5%, #000 100%),
+    radial-gradient(circle 6px at calc(50% + 28px) 96px, transparent 90%, #000 100%);
+  -webkit-mask-composite: destination-in;
+  mask-image:
+    radial-gradient(circle 31.25px at 50% 68px, transparent 96.5%, #000 100%),
+    radial-gradient(circle 6px at calc(50% + 28px) 96px, transparent 90%, #000 100%);
+  mask-composite: intersect;
 }
 
 

@@ -79,6 +79,61 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.THEME, darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  // Mount scroll-locked dark-mode blend stage on the SupportKori widget popup so the cross-origin
+  // iframe renders in LocalMark's #0f1624 dark slate theme while preserving true avatar & status-dot colors
+  useEffect(() => {
+    let cleanupLoadListener: (() => void) | null = null;
+
+    const attachSupportKoriDarkStage = (): boolean => {
+      const container = document.querySelector<HTMLElement>('.sk-widget-iframe-container');
+      const iframe = container?.querySelector<HTMLIFrameElement>('.sk-widget-iframe');
+      if (!container || !iframe) return false;
+      if (container.querySelector('.sk-widget-iframe-stage')) return true;
+
+      const stage = document.createElement('div');
+      stage.className = 'sk-widget-iframe-stage';
+
+      const invertLayer = document.createElement('div');
+      invertLayer.className = 'sk-dark-blend-invert';
+      invertLayer.setAttribute('aria-hidden', 'true');
+
+      const tintLayer = document.createElement('div');
+      tintLayer.className = 'sk-dark-blend-tint';
+      tintLayer.setAttribute('aria-hidden', 'true');
+
+      const markLoaded = () => stage.classList.add('sk-iframe-loaded');
+      iframe.addEventListener('load', markLoaded);
+      // widget.js mounts the iframe immediately on page load; also reveal cutout smoothly once ready
+      const fallbackTimer = window.setTimeout(markLoaded, 1200);
+      cleanupLoadListener = () => {
+        iframe.removeEventListener('load', markLoaded);
+        window.clearTimeout(fallbackTimer);
+      };
+
+      iframe.parentNode?.insertBefore(stage, iframe);
+      stage.appendChild(iframe);
+      stage.appendChild(invertLayer);
+      stage.appendChild(tintLayer);
+      return true;
+    };
+
+    if (attachSupportKoriDarkStage()) {
+      return () => cleanupLoadListener?.();
+    }
+
+    const mutationObserver = new MutationObserver(() => {
+      if (attachSupportKoriDarkStage()) {
+        mutationObserver.disconnect();
+      }
+    });
+    mutationObserver.observe(document.body, { childList: true, subtree: true });
+
+    return () => {
+      mutationObserver.disconnect();
+      cleanupLoadListener?.();
+    };
+  }, []);
+
   // 3-Step Wizard State
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
   const [step2InitialScope, setStep2InitialScope] = useState<ResolutionTargetScope>('GLOBAL');
