@@ -49,6 +49,16 @@ body::-webkit-scrollbar,
   height: var(--sb-size-thin);
 }
 
+html::-webkit-scrollbar-button,
+body::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button,
+.custom-scrollbar::-webkit-scrollbar-button,
+.custom-scrollbar-thin::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 html::-webkit-scrollbar-track,
 body::-webkit-scrollbar-track,
 *::-webkit-scrollbar-track,
@@ -99,8 +109,8 @@ body::-webkit-scrollbar-corner,
   background: var(--sb-track);
 }
 
-/* Fallback for browsers that do not support ::-webkit-scrollbar */
-@supports not selector(::-webkit-scrollbar) {
+/* Firefox-only fallback (never apply scrollbar-width in Chromium, which disables ::-webkit-scrollbar) */
+@supports (-moz-appearance: none) {
   html,
   body,
   *,
@@ -134,9 +144,9 @@ html.dark body .sk-widget-btn:hover {
 }
 
 body .sk-widget-iframe-container {
-  width: min(368px, calc(100vw - 24px)) !important;
+  width: min(376px, calc(100vw - 24px)) !important;
   height: auto !important;
-  max-height: min(764px, calc(100vh - 156px)) !important;
+  max-height: min(864px, calc(100vh - 156px)) !important;
   overflow-y: auto !important;
   overflow-x: hidden !important;
   background: #ffffff !important;
@@ -147,25 +157,51 @@ body .sk-widget-iframe-container {
 }
 
 body .sk-widget-iframe-container::-webkit-scrollbar {
-  width: var(--sb-size-thin) !important;
+  width: 8px !important;
+}
+
+body .sk-widget-iframe-container::-webkit-scrollbar-button {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+body .sk-widget-iframe-container::-webkit-scrollbar-track {
+  background: var(--sb-track) !important;
+  border-radius: 9999px !important;
+  margin: 8px 0 !important;
 }
 
 body .sk-widget-iframe-container::-webkit-scrollbar-thumb {
-  border-width: 1px !important;
+  background: var(--sb-thumb) !important;
+  border-radius: 9999px !important;
+  border: 2px solid var(--sb-track) !important;
+  background-clip: padding-box !important;
+}
+
+body .sk-widget-iframe-container::-webkit-scrollbar-thumb:hover {
+  background: var(--sb-thumb-hover) !important;
 }
 
 html.dark body .sk-widget-iframe-container {
-  background: #141416 !important;
+  background: #131416 !important;
   border: 1px solid rgba(51, 65, 85, 0.85) !important;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.65) !important;
 }
 
-/* Give the cross-origin iframe enough vertical room so its inner native OS scrollbar disappears,
-   letting our custom-styled .sk-widget-iframe-container scrollbar handle scrolling on shorter viewports */
+/* Inner scrollable stage so dark-mode preservation overlays scroll locked 1:1 with the iframe */
+.sk-widget-iframe-stage {
+  position: relative;
+  width: 100%;
+  height: 860px;
+}
+
+/* Give the cross-origin iframe 860px height so its internal overflow-y-auto container
+   never triggers a native OS scrollbar — scrolling is handled exclusively by our custom scrollbar on .sk-widget-iframe-container */
 body .sk-widget-iframe {
   display: block !important;
   width: 100% !important;
-  height: 760px !important;
+  height: 860px !important;
   border: none !important;
   border-radius: 14px !important;
   background: #ffffff !important;
@@ -174,7 +210,40 @@ body .sk-widget-iframe {
 }
 
 html.dark body .sk-widget-iframe {
-  filter: invert(0.92) hue-rotate(180deg) saturate(1.1) contrast(0.97) !important;
+  filter: invert(0.925) hue-rotate(180deg) !important;
+}
+
+/* Dark-mode true-color preservation overlays (hidden in Light Mode, pointer-events: none so all clicks pass straight through) */
+.sk-dark-avatar-preserve,
+.sk-dark-cta-preserve {
+  display: none;
+  position: absolute;
+  pointer-events: none;
+  z-index: 10;
+}
+
+html.dark .sk-dark-avatar-preserve {
+  display: block;
+  top: 36px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 64px;
+  height: 64px;
+  border-radius: 9999px;
+  backdrop-filter: invert(1) hue-rotate(180deg) contrast(1.08) brightness(1.04);
+  -webkit-backdrop-filter: invert(1) hue-rotate(180deg) contrast(1.08) brightness(1.04);
+}
+
+html.dark .sk-dark-cta-preserve {
+  display: block;
+  bottom: 92px;
+  left: 24px;
+  right: 24px;
+  height: 52px;
+  border-radius: 12px;
+  backdrop-filter: invert(1) hue-rotate(180deg) saturate(1.38) contrast(1.08) brightness(1.04);
+  -webkit-backdrop-filter: invert(1) hue-rotate(180deg) saturate(1.38) contrast(1.08) brightness(1.04);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
 

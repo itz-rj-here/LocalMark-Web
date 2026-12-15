@@ -469,19 +469,25 @@ export function calculateLogoPlacement(
 }
 
 /**
- * Calculates text watermark font size and bounding box placement.
+ * Calculates text watermark font size and bounding box placement (supports multi-line text).
  */
 export function calculateTextPlacement(
   canvasW: number,
   canvasH: number,
   core: WatermarkCoreSettings,
-  measuredTextWidth?: number
+  measuredTextWidth?: number,
+  overrideText?: string
 ): ComputedBoxPlacement & { fontSize: number } {
   const fontSize = Math.max(14, Math.min(canvasW, canvasH) * (core.scale / 100) * 0.45);
-  const textStr = core.text || '';
+  const textStr = overrideText !== undefined ? overrideText : core.text || '';
+  const lines = textStr.split('\n').filter((l) => l.length > 0);
+  const lineCount = Math.max(1, lines.length);
+  const longestLineLen = lines.reduce((max, l) => Math.max(max, l.length), 0);
   const estimatedWidth =
-    measuredTextWidth !== undefined ? measuredTextWidth : Math.max(fontSize, textStr.length * fontSize * 0.56);
-  const wmH = fontSize * 1.25;
+    measuredTextWidth !== undefined
+      ? measuredTextWidth
+      : Math.max(fontSize, longestLineLen * fontSize * 0.56);
+  const wmH = fontSize * 1.25 * lineCount;
 
   const placement = calculatePositionOnCanvas(
     canvasW,
@@ -506,7 +512,8 @@ export function calculateTextPlacement(
  * Evaluates Smart Warnings for a selected MediaItem and current WatermarkSettings.
  */
 export function evaluateSmartWarnings(
-  item: Pick<MediaItem, 'width' | 'height' | 'group' | 'isCorrupted'> | null,
+  item: Pick<MediaItem, 'width' | 'height' | 'group' | 'isCorrupted'> &
+    Partial<Pick<MediaItem, 'name' | 'exif'>> | null,
   settings: WatermarkSettings,
   logo: WatermarkLogo | null
 ): SmartWarning[] {
@@ -536,6 +543,12 @@ export function evaluateSmartWarnings(
 
   const needsLogo = core.watermarkType === 'logo' || core.watermarkType === 'both';
   const needsText = core.watermarkType === 'text' || core.watermarkType === 'both';
+  const resolvedText = resolveWatermarkText(core.text, {
+    name: item.name || '',
+    width: item.width,
+    height: item.height,
+    exif: item.exif || {},
+  });
 
   if (needsLogo && !logo) {
     warnings.push({
@@ -551,13 +564,20 @@ export function evaluateSmartWarnings(
       severity: 'warning',
       message: 'Watermark text is empty — text layer will be skipped',
     });
+  } else if (needsText && hasDynamicExifTags(core.text) && resolvedText.trim().length === 0) {
+    warnings.push({
+      id: 'missing_exif_for_tags',
+      severity: 'warning',
+      message:
+        'This file has no embedded EXIF tags matching your template — text watermark will be skipped for this item',
+    });
   }
 
   const logoAspect = logo && logo.height > 0 ? logo.width / logo.height : 2.5;
   const activePlacement =
     needsLogo && logo
       ? calculateLogoPlacement(target.width, target.height, core, logoAspect)
-      : calculateTextPlacement(target.width, target.height, core);
+      : calculateTextPlacement(target.width, target.height, core, undefined, resolvedText);
 
   // Tiny check: under 44x24px
   if (activePlacement.width < 44 || activePlacement.height < 24) {
@@ -991,15 +1011,17 @@ function readIfd(
     const count = view.getUint32(entryOffset + 4, le);
     const valueOffset = tiffStart + view.getUint32(entryOffset + 8, le);
 
-    if (tag === 0x010f && type === 2 && valueOffset < bytes.length) {
+    const asciiValid = type === 2 && (count <= 4 || valueOffset < bytes.length);
+
+    if (tag === 0x010f && asciiValid) {
       exif.make = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
-    } else if (tag === 0x0110 && type === 2 && valueOffset < bytes.length) {
+    } else if (tag === 0x0110 && asciiValid) {
       exif.model = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
     } else if (tag === 0x0112 && type === 3) {
       exif.orientation = view.getUint16(entryOffset + 8, le);
-    } else if (tag === 0x0131 && type === 2 && valueOffset < bytes.length) {
+    } else if (tag === 0x0131 && asciiValid) {
       exif.software = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
-    } else if (tag === 0x0132 && type === 2 && valueOffset < bytes.length) {
+    } else if (tag === 0x0132 && asciiValid) {
       exif.dateTaken = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
     } else if (tag === 0x8769) {
       exifSubIfdOffset = view.getUint32(entryOffset + 8, le);
@@ -1023,12 +1045,12 @@ function readIfd(
       if (den > 0) {
         exif.focalLength = `${Math.round(num / den)}mm`;
       }
-    } else if (tag === 0x9003 && type === 2 && valueOffset < bytes.length) {
+    } else if (tag === 0x9003 && asciiValid) {
       exif.dateTaken = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
     } else if (tag === 0xa001 && type === 3) {
       const cs = view.getUint16(entryOffset + 8, le);
       exif.colorSpace = cs === 1 ? 'sRGB' : cs === 2 ? 'Adobe RGB' : 'Uncalibrated';
-    } else if (tag === 0xa434 && type === 2 && valueOffset < bytes.length) {
+    } else if (tag === 0xa434 && asciiValid) {
       exif.lens = readAsciiString(bytes, count <= 4 ? entryOffset + 8 : valueOffset, count);
     }
   }
@@ -1036,6 +1058,171 @@ function readIfd(
   if (exifSubIfdOffset > 0 && tiffStart + exifSubIfdOffset + 2 <= bytes.length) {
     readIfd(view, bytes, tiffStart, tiffStart + exifSubIfdOffset, le, exif);
   }
+}
+
+export interface ExifTagDefinition {
+  token: string;
+  label: string;
+  sample: string;
+  description: string;
+}
+
+export interface ExifWatermarkTemplate {
+  id: string;
+  label: string;
+  template: string;
+  description: string;
+}
+
+export const EXIF_WATERMARK_TAGS: ExifTagDefinition[] = [
+  { token: '{camera}', label: 'Camera', sample: 'Canon EOS R5', description: 'Camera make & model' },
+  { token: '{model}', label: 'Model', sample: 'EOS R5', description: 'Camera model only' },
+  { token: '{make}', label: 'Make', sample: 'Canon', description: 'Camera brand/make' },
+  { token: '{shutter}', label: 'Shutter', sample: '1/1000s', description: 'Shutter speed' },
+  { token: '{aperture}', label: 'Aperture', sample: 'f/2.8', description: 'Lens f-stop' },
+  { token: '{iso}', label: 'ISO', sample: 'ISO 400', description: 'ISO sensitivity' },
+  { token: '{focal}', label: 'Focal', sample: '85mm', description: 'Focal length' },
+  { token: '{lens}', label: 'Lens', sample: 'RF 85mm F1.2L', description: 'Lens model' },
+  { token: '{date}', label: 'Date Taken', sample: '2026-10-20', description: 'Capture date (YYYY-MM-DD)' },
+  { token: '{datetime}', label: 'Date & Time', sample: '2026-10-20 14:30', description: 'Capture date & time' },
+  { token: '{resolution}', label: 'Resolution', sample: '4000×2667', description: 'Media pixel dimensions' },
+  { token: '{filename}', label: 'Filename', sample: 'IMG_0421', description: 'Original file name' },
+];
+
+export const EXIF_WATERMARK_TEMPLATES: ExifWatermarkTemplate[] = [
+  {
+    id: 'camera_exposure',
+    label: 'Camera + Exposure',
+    template: '{camera} · {focal} · {aperture} · {shutter} · {iso}',
+    description: 'Single-line camera body and exposure settings',
+  },
+  {
+    id: 'camera_date',
+    label: 'Camera + Date',
+    template: '{camera} · {shutter} · {date}',
+    description: 'Camera model, shutter speed, and capture date',
+  },
+  {
+    id: 'two_line_exif',
+    label: '2-Line EXIF Stamp',
+    template: '{camera}\n{focal} · {aperture} · {shutter} · {iso} · {date}',
+    description: 'Camera on line 1, exposure & date on line 2',
+  },
+  {
+    id: 'date_only',
+    label: 'Date & Time Stamp',
+    template: '{datetime}',
+    description: 'Classic camera date & time stamp',
+  },
+];
+
+const DYNAMIC_EXIF_TOKEN_PATTERN =
+  /\{(camera|model|make|lens|shutter|aperture|iso|focal|date|datetime|resolution|filename)\}/i;
+
+/**
+ * Returns true if the watermark text contains any dynamic EXIF/media tag placeholder.
+ */
+export function hasDynamicExifTags(text: string): boolean {
+  return DYNAMIC_EXIF_TOKEN_PATTERN.test(text || '');
+}
+
+/**
+ * Formats an EXIF capture timestamp (e.g. "2026:10:20 14:35:09") into a clean date or date+time string.
+ */
+export function formatExifDate(dateTaken?: string, includeTime = false): string {
+  if (!dateTaken) return '';
+  const trimmed = dateTaken.trim();
+  if (!trimmed) return '';
+
+  const match = trimmed.match(/^(\d{4})[:\-/](\d{2})[:\-/](\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (match) {
+    const [, year, month, day, hh, mm] = match;
+    if (includeTime && hh !== undefined && mm !== undefined) {
+      return `${year}-${month}-${day} ${hh}:${mm}`;
+    }
+    return `${year}-${month}-${day}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Combines EXIF make and model cleanly without repeating the brand name (e.g. "Canon" + "Canon EOS R5" -> "Canon EOS R5").
+ */
+export function formatCameraDisplayName(make?: string, model?: string): string {
+  const cleanMake = (make || '').trim();
+  const cleanModel = (model || '').trim();
+  if (cleanMake && cleanModel) {
+    if (cleanModel.toLowerCase().startsWith(cleanMake.toLowerCase())) {
+      return cleanModel;
+    }
+    return `${cleanMake} ${cleanModel}`;
+  }
+  return cleanModel || cleanMake || '';
+}
+
+/**
+ * Resolves dynamic EXIF & media metadata tags inside a watermark text template for a specific MediaItem.
+ * Cleans up orphaned separators (·, •, |, /, —, -) on each line when an individual EXIF field is missing.
+ */
+export function resolveWatermarkText(
+  template: string,
+  item?: Pick<MediaItem, 'name' | 'width' | 'height' | 'exif'> | null
+): string {
+  if (!template) return '';
+  if (!hasDynamicExifTags(template)) return template;
+
+  const exif = item?.exif || {};
+  const isoValue = exif.iso !== undefined && exif.iso > 0 ? `ISO ${exif.iso}` : '';
+  const baseFilename = item?.name ? item.name.replace(/\.[^.]+$/, '') : '';
+  const resolutionValue =
+    item && item.width > 0 && item.height > 0 ? `${item.width}×${item.height}` : '';
+
+  const tokenValues: Record<string, string> = {
+    camera: formatCameraDisplayName(exif.make, exif.model),
+    make: (exif.make || '').trim(),
+    model: (exif.model || '').trim(),
+    lens: (exif.lens || '').trim(),
+    shutter: (exif.shutterSpeed || '').trim(),
+    aperture: (exif.aperture || '').trim(),
+    iso: isoValue,
+    focal: (exif.focalLength || '').trim(),
+    date: formatExifDate(exif.dateTaken, false),
+    datetime: formatExifDate(exif.dateTaken, true),
+    resolution: resolutionValue,
+    filename: baseFilename,
+  };
+
+  const resolvedLines = template
+    .split('\n')
+    .map((rawLine) => {
+      // Handle explicit "ISO {iso}" gracefully so it neither doubles ("ISO ISO 400") nor leaves a bare "ISO"
+      let line = rawLine.replace(/\bISO\s+\{iso\}/gi, () => isoValue);
+
+      line = line.replace(
+        /\{(camera|model|make|lens|shutter|aperture|iso|focal|date|datetime|resolution|filename)\}/gi,
+        (_match, rawKey: string) => tokenValues[rawKey.toLowerCase()] ?? ''
+      );
+
+      // Clean up consecutive or orphaned separators left behind by missing EXIF fields
+      const sepClass = '[·•|/—–-]';
+      let prev = '';
+      while (line !== prev) {
+        prev = line;
+        // Collapse repeated separators separated by optional whitespace (e.g. " ·  · " -> " · ")
+        line = line.replace(new RegExp(`(\\s*${sepClass}\\s*){2,}`, 'g'), (m) => {
+          const firstSep = m.match(new RegExp(sepClass))?.[0] || '·';
+          return ` ${firstSep} `;
+        });
+        // Strip leading or trailing separators on the line
+        line = line.replace(new RegExp(`^\\s*${sepClass}+\\s*`), '');
+        line = line.replace(new RegExp(`\\s*${sepClass}+\\s*$`), '');
+      }
+
+      return line.replace(/[ \t]{2,}/g, ' ').trim();
+    })
+    .filter((line) => line.length > 0);
+
+  return resolvedLines.join('\n');
 }
 
 export function formatBytes(bytes: number): string {

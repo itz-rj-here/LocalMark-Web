@@ -79,6 +79,43 @@ export default function App() {
     localStorage.setItem(STORAGE_KEYS.THEME, darkMode ? 'dark' : 'light');
   }, [darkMode]);
 
+  // Enhance SupportKori widget popup with true-color avatar & Support CTA preservation in dark mode
+  useEffect(() => {
+    const attachSupportKoriStage = (): boolean => {
+      const container = document.querySelector<HTMLElement>('.sk-widget-iframe-container');
+      const iframe = container?.querySelector<HTMLIFrameElement>('.sk-widget-iframe');
+      if (!container || !iframe) return false;
+      if (container.querySelector('.sk-widget-iframe-stage')) return true;
+
+      const stage = document.createElement('div');
+      stage.className = 'sk-widget-iframe-stage';
+
+      const avatarOverlay = document.createElement('div');
+      avatarOverlay.className = 'sk-dark-avatar-preserve';
+      avatarOverlay.setAttribute('aria-hidden', 'true');
+
+      const ctaOverlay = document.createElement('div');
+      ctaOverlay.className = 'sk-dark-cta-preserve';
+      ctaOverlay.setAttribute('aria-hidden', 'true');
+
+      iframe.parentNode?.insertBefore(stage, iframe);
+      stage.appendChild(iframe);
+      stage.appendChild(avatarOverlay);
+      stage.appendChild(ctaOverlay);
+      return true;
+    };
+
+    if (attachSupportKoriStage()) return;
+
+    const observer = new MutationObserver(() => {
+      if (attachSupportKoriStage()) {
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, []);
+
   // 3-Step Wizard State
   const [activeStep, setActiveStep] = useState<1 | 2 | 3>(1);
   const [step2InitialScope, setStep2InitialScope] = useState<ResolutionTargetScope>('GLOBAL');

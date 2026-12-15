@@ -472,5 +472,218 @@ test('parseIsoBmffVideoMetadata reads MP4/MOV dimensions and 90-degree rotation 
   assert.equal(String.fromCharCode(rebranded[8], rebranded[9], rebranded[10], rebranded[11]), 'qt  ');
 });
 
+import {
+  formatCameraDisplayName,
+  formatExifDate,
+  hasDynamicExifTags,
+  parseExifFromJpegBytes,
+  resolveWatermarkText,
+} from './watermarkEngine';
+
+test('resolveWatermarkText substitutes EXIF metadata tags, deduplicates make/model, and cleans orphan separators', () => {
+  assert.equal(formatCameraDisplayName('Canon', 'Canon EOS R5'), 'Canon EOS R5');
+  assert.equal(formatCameraDisplayName('Sony', 'ILCE-7RM5'), 'Sony ILCE-7RM5');
+  assert.equal(formatExifDate('2026:10:20 14:35:09', false), '2026-10-20');
+  assert.equal(formatExifDate('2026:10:20 14:35:09', true), '2026-10-20 14:35');
+  assert.equal(hasDynamicExifTags('{camera} · {shutter}'), true);
+  assert.equal(hasDynamicExifTags('© Studio Watermark'), false);
+
+  const fullPhoto = {
+    name: 'sunset_0421.JPG',
+    width: 6000,
+    height: 4000,
+    exif: {
+      make: 'Canon',
+      model: 'Canon EOS R5',
+      lens: 'RF 85mm F1.2L',
+      shutterSpeed: '1/1000s',
+      aperture: 'f/2.8',
+      iso: 400,
+      focalLength: '85mm',
+      dateTaken: '2026:10:20 14:35:09',
+    },
+  };
+
+  assert.equal(
+    resolveWatermarkText('{camera} · {focal} · {aperture} · {shutter} · {iso}', fullPhoto),
+    'Canon EOS R5 · 85mm · f/2.8 · 1/1000s · ISO 400'
+  );
+
+  // Explicit "ISO {iso}" should not double up to "ISO ISO 400"
+  assert.equal(
+    resolveWatermarkText('{camera} · ISO {iso} · {date}', fullPhoto),
+    'Canon EOS R5 · ISO 400 · 2026-10-20'
+  );
+
+  // Multi-line template + resolution + filename
+  assert.equal(
+    resolveWatermarkText('{camera} · {lens}\n{shutter} · {datetime} · {resolution} · {filename}', fullPhoto),
+    'Canon EOS R5 · RF 85mm F1.2L\n1/1000s · 2026-10-20 14:35 · 6000×4000 · sunset_0421'
+  );
+
+  // Partial EXIF cleans up consecutive and leading/trailing separators cleanly
+  const partialPhoto = {
+    name: 'phone.jpg',
+    width: 4032,
+    height: 3024,
+    exif: {
+      model: 'Pixel 9 Pro',
+      dateTaken: '2026:11:02 09:15:00',
+    },
+  };
+  assert.equal(
+    resolveWatermarkText('{camera} · {focal} · {aperture} · {shutter} · {iso} · {date}', partialPhoto),
+    'Pixel 9 Pro · 2026-11-02'
+  );
+
+  // Missing EXIF yields empty string for pure EXIF template and triggers smart warning
+  const noExifPhoto = {
+    name: 'screenshot.png',
+    width: 1920,
+    height: 1080,
+    group: 'Landscape 16:9' as const,
+    exif: {},
+  };
+  assert.equal(resolveWatermarkText('{camera} · {shutter} · {date}', noExifPhoto), '');
+
+  const exifSettings = {
+    ...DEFAULT_WATERMARK_SETTINGS,
+    watermarkType: 'text' as const,
+    text: '{camera} · {shutter} · {date}',
+  };
+  const missingWarnings = evaluateSmartWarnings(noExifPhoto, exifSettings, null);
+  assert.equal(missingWarnings.some((w) => w.id === 'missing_exif_for_tags'), true);
+
+  const presentWarnings = evaluateSmartWarnings(
+    { ...fullPhoto, group: 'Very Large (4K+)' as const },
+    exifSettings,
+    null
+  );
+  assert.equal(presentWarnings.some((w) => w.id === 'missing_exif_for_tags'), false);
+});
+
+test('parseExifFromJpegBytes reads short inline ASCII (<=4 chars), shutter, aperture, ISO, focal length, and date taken', () => {
+  // Build a minimal valid JPEG with APP1 EXIF segment (little-endian TIFF)
+  const buf = new Uint8Array(512);
+  const view = new DataView(buf.buffer);
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) buf[offset + i] = str.charCodeAt(i);
+    buf[offset + str.length] = 0;
+  };
+
+  // SOI
+  buf[0] = 0xff;
+  buf[1] = 0xd8;
+  // APP1 marker
+  buf[2] = 0xff;
+  buf[3] = 0xe1;
+  // Exif\0\0
+  writeAscii(6, 'Exif');
+  buf[10] = 0;
+  buf[11] = 0;
+
+  const tiffStart = 12;
+  // Little-endian 'II', magic 42, IFD0 offset = 8
+  buf[tiffStart] = 0x49;
+  buf[tiffStart + 1] = 0x49;
+  view.setUint16(tiffStart + 2, 42, true);
+  view.setUint32(tiffStart + 4, 8, true);
+
+  // IFD0 at tiffStart + 8 (3 entries: Make="DJI\0" inline, Model="Mavic 3 Pro\0", ExifIFD ptr)
+  const ifd0 = tiffStart + 8;
+  view.setUint16(ifd0, 3, true);
+  let e = ifd0 + 2;
+
+  // Entry 1: Make (0x010f), ASCII(2), count=4 -> inline "DJI\0"
+  view.setUint16(e, 0x010f, true);
+  view.setUint16(e + 2, 2, true);
+  view.setUint32(e + 4, 4, true);
+  writeAscii(e + 8, 'DJI');
+  e += 12;
+
+  // Entry 2: Model (0x0110), ASCII(2), count=12 -> offset 100
+  const modelRel = 100;
+  view.setUint16(e, 0x0110, true);
+  view.setUint16(e + 2, 2, true);
+  view.setUint32(e + 4, 12, true);
+  view.setUint32(e + 8, modelRel, true);
+  writeAscii(tiffStart + modelRel, 'Mavic 3 Pro');
+  e += 12;
+
+  // Entry 3: ExifSubIFD (0x8769), LONG(4), count=1 -> offset 140
+  const exifIfdRel = 140;
+  view.setUint16(e, 0x8769, true);
+  view.setUint16(e + 2, 4, true);
+  view.setUint32(e + 4, 1, true);
+  view.setUint32(e + 8, exifIfdRel, true);
+
+  // ExifSubIFD at tiffStart + 140 (5 entries: ExposureTime, FNumber, ISO, DateTimeOriginal, FocalLength)
+  const subIfd = tiffStart + exifIfdRel;
+  view.setUint16(subIfd, 5, true);
+  let se = subIfd + 2;
+  let dataRel = 240;
+
+  // ExposureTime (0x829a) = 1/500
+  view.setUint16(se, 0x829a, true);
+  view.setUint16(se + 2, 5, true);
+  view.setUint32(se + 4, 1, true);
+  view.setUint32(se + 8, dataRel, true);
+  view.setUint32(tiffStart + dataRel, 1, true);
+  view.setUint32(tiffStart + dataRel + 4, 500, true);
+  dataRel += 8;
+  se += 12;
+
+  // FNumber (0x829d) = 28/10 -> f/2.8
+  view.setUint16(se, 0x829d, true);
+  view.setUint16(se + 2, 5, true);
+  view.setUint32(se + 4, 1, true);
+  view.setUint32(se + 8, dataRel, true);
+  view.setUint32(tiffStart + dataRel, 28, true);
+  view.setUint32(tiffStart + dataRel + 4, 10, true);
+  dataRel += 8;
+  se += 12;
+
+  // ISO (0x8827) = 200
+  view.setUint16(se, 0x8827, true);
+  view.setUint16(se + 2, 3, true);
+  view.setUint32(se + 4, 1, true);
+  view.setUint16(se + 8, 200, true);
+  se += 12;
+
+  // DateTimeOriginal (0x9003) = "2026:10:20 17:45:12\0"
+  view.setUint16(se, 0x9003, true);
+  view.setUint16(se + 2, 2, true);
+  view.setUint32(se + 4, 20, true);
+  view.setUint32(se + 8, dataRel, true);
+  writeAscii(tiffStart + dataRel, '2026:10:20 17:45:12');
+  dataRel += 24;
+  se += 12;
+
+  // FocalLength (0x920a) = 24/1 -> 24mm
+  view.setUint16(se, 0x920a, true);
+  view.setUint16(se + 2, 5, true);
+  view.setUint32(se + 4, 1, true);
+  view.setUint32(se + 8, dataRel, true);
+  view.setUint32(tiffStart + dataRel, 24, true);
+  view.setUint32(tiffStart + dataRel + 4, 1, true);
+  dataRel += 8;
+
+  const segLength = tiffStart + dataRel - 4;
+  view.setUint16(4, segLength, false);
+  // EOI
+  buf[tiffStart + dataRel] = 0xff;
+  buf[tiffStart + dataRel + 1] = 0xd9;
+
+  const parsed = parseExifFromJpegBytes(buf.subarray(0, tiffStart + dataRel + 2));
+  assert.equal(parsed.make, 'DJI');
+  assert.equal(parsed.model, 'Mavic 3 Pro');
+  assert.equal(parsed.shutterSpeed, '1/500s');
+  assert.equal(parsed.aperture, 'f/2.8');
+  assert.equal(parsed.iso, 200);
+  assert.equal(parsed.focalLength, '24mm');
+  assert.equal(parsed.dateTaken, '2026:10:20 17:45:12');
+});
+
+
 
 

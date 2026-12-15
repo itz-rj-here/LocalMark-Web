@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BookmarkPlus,
+  Camera,
   ChevronDown,
   ChevronRight,
   Download,
@@ -39,9 +40,12 @@ import {
 } from '../types/localmark';
 import {
   BUILT_IN_PRESETS,
+  EXIF_WATERMARK_TAGS,
+  EXIF_WATERMARK_TEMPLATES,
   calculateTargetDimensions,
   evaluateSmartWarnings,
   formatBytes,
+  formatCameraDisplayName,
   formatDurationMmSs,
   formatOutputFilename,
   formatResolutionScopeLabel,
@@ -49,6 +53,8 @@ import {
   getMergedSettingsForGroup,
   getMergedSettingsForItem,
   groupItemsByExactResolution,
+  hasDynamicExifTags,
+  resolveWatermarkText,
 } from '../utils/watermarkEngine';
 import { drawBaseMediaToCanvas, drawWatermarkOverlay } from '../utils/canvasRenderer';
 
@@ -207,6 +213,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
   const beforeCanvasRef = useRef<HTMLCanvasElement>(null);
   const afterCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  const textInputRef = useRef<HTMLTextAreaElement>(null);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
 
   // Determine the active CoreSettings being edited (Global -> Category Group -> Exact W×H Resolution)
@@ -296,7 +303,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
         tileSpacing: Math.round(previewCoreSettings.tileSpacing * scaleRatio),
       };
 
-      await drawWatermarkOverlay(aCtx, cw, ch, scaledCore, logo);
+      await drawWatermarkOverlay(aCtx, cw, ch, scaledCore, logo, selectedItem);
     };
 
     renderPreview();
@@ -333,6 +340,63 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
 
   const toggleSection = (key: keyof typeof openSections) => {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // Dynamic EXIF watermark state & helpers
+  const usesDynamicExif = hasDynamicExifTags(activeCoreSettings.text);
+  const isExifStampActive =
+    usesDynamicExif &&
+    (activeCoreSettings.watermarkType === 'text' || activeCoreSettings.watermarkType === 'both');
+
+  const resolvedExifPreview = React.useMemo(
+    () => resolveWatermarkText(activeCoreSettings.text, selectedItem),
+    [activeCoreSettings.text, selectedItem]
+  );
+
+  const handleApplyExifTemplate = (template: string) => {
+    const patch: Partial<WatermarkCoreSettings> = {
+      text: template,
+    };
+    if (activeCoreSettings.watermarkType === 'logo') {
+      patch.watermarkType = logo ? 'both' : 'text';
+      if (!logo && activeCoreSettings.scale > 10) {
+        patch.scale = 8;
+      }
+      if (activeCoreSettings.shadowBlur === 0) {
+        patch.shadowBlur = 6;
+      }
+    }
+    onUpdateCoreSettings(patch, editingScope);
+  };
+
+  const handleInsertExifTag = (token: string) => {
+    const current = activeCoreSettings.text || '';
+    const el = textInputRef.current;
+    let nextText: string;
+
+    if (el && document.activeElement === el && el.selectionStart !== null && el.selectionEnd !== null) {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const before = current.slice(0, start);
+      const after = current.slice(end);
+      const needsSep = before.length > 0 && !/[\s·•|/—–\-\n]$/.test(before);
+      const insertChunk = needsSep ? ` · ${token}` : token;
+      nextText = `${before}${insertChunk}${after}`;
+    } else if (current.trim().length === 0) {
+      nextText = token;
+    } else {
+      const needsSep = !/[\s·•|/—–\-\n]$/.test(current);
+      nextText = `${current}${needsSep ? ' · ' : ''}${token}`;
+    }
+
+    const patch: Partial<WatermarkCoreSettings> = { text: nextText };
+    if (activeCoreSettings.watermarkType === 'logo') {
+      patch.watermarkType = logo ? 'both' : 'text';
+      if (!logo && activeCoreSettings.scale > 10) {
+        patch.scale = 8;
+      }
+    }
+    onUpdateCoreSettings(patch, editingScope);
   };
 
   const handleExportPresets = () => {
@@ -855,7 +919,7 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                 <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-100 dark:border-slate-800/80">
                   <div className="text-slate-400 dark:text-slate-500">Camera Make / Model</div>
                   <div className="font-medium text-slate-800 dark:text-slate-200 mt-0.5 break-words leading-snug">
-                    {[selectedItem.exif.make, selectedItem.exif.model].filter(Boolean).join(' ') ||
+                    {formatCameraDisplayName(selectedItem.exif.make, selectedItem.exif.model) ||
                       'Unlisted / Native'}
                   </div>
                 </div>
@@ -1266,21 +1330,127 @@ export const Step2ConfigureWatermark: React.FC<Step2ConfigureWatermarkProps> = (
                   ))}
                 </div>
 
+                {/* Dynamic EXIF Metadata Tags Quick Panel */}
+                <div className="rounded-lg border border-indigo-500/25 bg-indigo-500/[0.04] dark:bg-indigo-500/[0.07] p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <span>Dynamic EXIF Metadata Tags</span>
+                    </span>
+                    {isExifStampActive ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-semibold text-[10px]">
+                        Active
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleApplyExifTemplate(EXIF_WATERMARK_TEMPLATES[1].template)}
+                        className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-[10px] transition-colors cursor-pointer"
+                      >
+                        Enable EXIF Stamp
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Auto-fill each photo&apos;s camera model, shutter speed, aperture, ISO, and date taken.
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {EXIF_WATERMARK_TEMPLATES.map((tpl) => {
+                      const isSelected =
+                        isExifStampActive && activeCoreSettings.text.trim() === tpl.template;
+                      return (
+                        <button
+                          key={tpl.id}
+                          type="button"
+                          title={tpl.description}
+                          onClick={() => handleApplyExifTemplate(tpl.template)}
+                          className={`px-2 py-1.5 rounded-md border text-left text-[11px] font-medium transition-colors cursor-pointer truncate ${
+                            isSelected
+                              ? 'border-indigo-500 bg-indigo-600 text-white shadow-sm'
+                              : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900/70 text-slate-700 dark:text-slate-200 hover:border-indigo-400 dark:hover:border-indigo-500'
+                          }`}
+                        >
+                          {tpl.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {(activeCoreSettings.watermarkType === 'text' ||
                   activeCoreSettings.watermarkType === 'both') && (
-                  <div className="space-y-3 pt-2">
+                  <div className="space-y-3 pt-1">
                     <div>
-                      <label htmlFor="wm-text-input" className="block text-slate-500 dark:text-slate-400 mb-1">
-                        Watermark Text
-                      </label>
-                      <input
+                      <div className="flex items-center justify-between mb-1">
+                        <label htmlFor="wm-text-input" className="text-slate-500 dark:text-slate-400">
+                          Watermark Text &amp; EXIF Template
+                        </label>
+                        <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                          Supports multi-line &amp; {'{tags}'}
+                        </span>
+                      </div>
+                      <textarea
+                        ref={textInputRef}
                         id="wm-text-input"
-                        type="text"
+                        rows={2}
                         value={activeCoreSettings.text}
                         onChange={(e) => onUpdateCoreSettings({ text: e.target.value }, editingScope)}
-                        placeholder="© LocalMark Studio"
-                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                        placeholder="© LocalMark Studio or {camera} · {shutter} · {date}"
+                        className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-mono text-[11px] leading-snug resize-y"
                       />
+
+                      {/* Clickable EXIF Tag Chips */}
+                      <div className="mt-2">
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-1">
+                          Insert dynamic EXIF tag:
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {EXIF_WATERMARK_TAGS.map((tag) => (
+                            <button
+                              key={tag.token}
+                              type="button"
+                              onClick={() => handleInsertExifTag(tag.token)}
+                              title={`${tag.description} — inserts ${tag.token} (e.g. ${tag.sample})`}
+                              aria-label={`Insert ${tag.label} tag ${tag.token}`}
+                              className="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80 hover:border-indigo-400 dark:hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-300 text-slate-600 dark:text-slate-300 text-[10px] font-mono transition-colors cursor-pointer"
+                            >
+                              + {tag.token}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Live Resolved EXIF Readout for Currently Previewed Photo */}
+                      {usesDynamicExif && (
+                        <div
+                          data-testid="exif-resolved-preview"
+                          className={`mt-2 px-2.5 py-2 rounded-lg border text-[11px] ${
+                            resolvedExifPreview.length > 0
+                              ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-800 dark:text-emerald-200'
+                              : 'border-amber-500/30 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px] opacity-80 mb-0.5">
+                            <span className="font-semibold uppercase tracking-wide">
+                              Resolved for preview photo
+                            </span>
+                            {selectedItem && (
+                              <span className="truncate max-w-[140px] font-mono">
+                                {selectedItem.name}
+                              </span>
+                            )}
+                          </div>
+                          {resolvedExifPreview.length > 0 ? (
+                            <div className="font-mono whitespace-pre-line break-words leading-snug">
+                              {resolvedExifPreview}
+                            </div>
+                          ) : (
+                            <div className="leading-snug">
+                              No embedded EXIF metadata found on this file. Photos with camera EXIF data will auto-fill these tags on preview &amp; export.
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div>

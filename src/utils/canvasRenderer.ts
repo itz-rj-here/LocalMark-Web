@@ -15,6 +15,7 @@ import {
   parseExifFromJpegBytes,
   parseIsoBmffVideoMetadata,
   rebrandMp4ToMov,
+  resolveWatermarkText,
 } from './watermarkEngine';
 
 // Cache loaded HTMLImageElements by URL for instant live preview rendering
@@ -963,18 +964,25 @@ export async function drawBaseMediaToCanvas(
 
 /**
  * Renders the exact 14-step watermark overlay onto `ctx` (assuming base image is already drawn or transparent).
+ * Resolves dynamic EXIF metadata tags (e.g. {camera}, {shutter}, {date}) per MediaItem when provided.
  */
 export async function drawWatermarkOverlay(
   ctx: CanvasRenderingContext2D,
   canvasW: number,
   canvasH: number,
   core: WatermarkCoreSettings,
-  logo: WatermarkLogo | null
+  logo: WatermarkLogo | null,
+  item?: Pick<MediaItem, 'name' | 'width' | 'height' | 'exif'> | null
 ): Promise<void> {
+  const resolvedText = resolveWatermarkText(core.text, item);
+  const textLines = resolvedText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
   const showLogo = (core.watermarkType === 'logo' || core.watermarkType === 'both') && logo !== null;
   const showText =
-    (core.watermarkType === 'text' || core.watermarkType === 'both') &&
-    core.text.trim().length > 0;
+    (core.watermarkType === 'text' || core.watermarkType === 'both') && textLines.length > 0;
 
   if (!showLogo && !showText) {
     return;
@@ -995,13 +1003,20 @@ export async function drawWatermarkOverlay(
   const logoAspect = logo && logo.height > 0 ? logo.width / logo.height : 2.5;
   const logoBox = calculateLogoPlacement(canvasW, canvasH, core, logoAspect);
 
-  // Measure text if needed
+  // Measure multi-line text if needed
   const fontSize = Math.max(14, Math.min(canvasW, canvasH) * (core.scale / 100) * 0.45);
+  const lineHeight = fontSize * 1.28;
   ctx.save();
   ctx.font = `600 ${fontSize}px ${core.fontFamily}`;
-  const textMetrics = ctx.measureText(core.text);
-  const textWidth = Math.max(fontSize, textMetrics.width);
-  const textHeight = fontSize * 1.25;
+  let maxLineWidth = fontSize;
+  for (const line of textLines) {
+    const metrics = ctx.measureText(line);
+    if (metrics.width > maxLineWidth) {
+      maxLineWidth = metrics.width;
+    }
+  }
+  const textWidth = maxLineWidth;
+  const textHeight = Math.max(lineHeight, textLines.length * lineHeight);
   ctx.restore();
 
   const textBox = calculatePositionOnCanvas(
@@ -1032,11 +1047,19 @@ export async function drawWatermarkOverlay(
       const totalH = logoBox.height + gap + textHeight;
       const logoTopY = -totalH / 2;
       ctx.drawImage(logoImg, -logoBox.width / 2, logoTopY, logoBox.width, logoBox.height);
-      drawStyledTextAtOrigin(ctx, core, fontSize, 0, logoTopY + logoBox.height + gap + textHeight / 2);
+      drawStyledTextAtOrigin(
+        ctx,
+        core,
+        textLines,
+        fontSize,
+        lineHeight,
+        0,
+        logoTopY + logoBox.height + gap + textHeight / 2
+      );
     } else if (showLogo && logoImg) {
       ctx.drawImage(logoImg, -logoBox.width / 2, -logoBox.height / 2, logoBox.width, logoBox.height);
     } else if (showText) {
-      drawStyledTextAtOrigin(ctx, core, fontSize, 0, 0);
+      drawStyledTextAtOrigin(ctx, core, textLines, fontSize, lineHeight, 0, 0);
     }
 
     ctx.restore();
@@ -1044,10 +1067,10 @@ export async function drawWatermarkOverlay(
 
   if (core.tiled) {
     // Step 10: Tiled Mode ON
-    const unitW = showLogo && logoImg ? logoBox.width : textWidth;
+    const unitW = showLogo && logoImg ? Math.max(logoBox.width, showText ? textWidth : 0) : textWidth;
     const unitH =
       showLogo && logoImg && showText
-        ? logoBox.height + fontSize * 1.6
+        ? logoBox.height + textHeight + fontSize * 0.4
         : showLogo && logoImg
           ? logoBox.height
           : textHeight;
@@ -1076,39 +1099,49 @@ export async function drawWatermarkOverlay(
 function drawStyledTextAtOrigin(
   ctx: CanvasRenderingContext2D,
   core: WatermarkCoreSettings,
+  lines: string[],
   fontSize: number,
+  lineHeight: number,
   x: number,
   y: number
 ) {
+  if (lines.length === 0) return;
   ctx.save();
   ctx.font = `600 ${fontSize}px ${core.fontFamily}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
-  // 1. Draw shadow first
-  if (core.shadowBlur > 0 || core.shadowOffsetX !== 0 || core.shadowOffsetY !== 0) {
-    ctx.save();
-    ctx.shadowBlur = core.shadowBlur;
-    ctx.shadowColor = core.shadowColor || 'rgba(0,0,0,0.7)';
-    ctx.shadowOffsetX = core.shadowOffsetX;
-    ctx.shadowOffsetY = core.shadowOffsetY;
+  const startY = y - ((lines.length - 1) * lineHeight) / 2;
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineText = lines[i];
+    const lineY = startY + i * lineHeight;
+
+    // 1. Draw shadow first
+    if (core.shadowBlur > 0 || core.shadowOffsetX !== 0 || core.shadowOffsetY !== 0) {
+      ctx.save();
+      ctx.shadowBlur = core.shadowBlur;
+      ctx.shadowColor = core.shadowColor || 'rgba(0,0,0,0.7)';
+      ctx.shadowOffsetX = core.shadowOffsetX;
+      ctx.shadowOffsetY = core.shadowOffsetY;
+      ctx.fillStyle = core.textColor;
+      ctx.fillText(lineText, x, lineY);
+      ctx.restore();
+    }
+
+    // 2. Draw outline stroke
+    if (core.outlineWidth > 0) {
+      ctx.lineJoin = 'round';
+      ctx.miterLimit = 2;
+      ctx.lineWidth = core.outlineWidth * 2;
+      ctx.strokeStyle = core.outlineColor;
+      ctx.strokeText(lineText, x, lineY);
+    }
+
+    // 3. Draw fill text
     ctx.fillStyle = core.textColor;
-    ctx.fillText(core.text, x, y);
-    ctx.restore();
+    ctx.fillText(lineText, x, lineY);
   }
-
-  // 2. Draw outline stroke
-  if (core.outlineWidth > 0) {
-    ctx.lineJoin = 'round';
-    ctx.miterLimit = 2;
-    ctx.lineWidth = core.outlineWidth * 2;
-    ctx.strokeStyle = core.outlineColor;
-    ctx.strokeText(core.text, x, y);
-  }
-
-  // 3. Draw fill text
-  ctx.fillStyle = core.textColor;
-  ctx.fillText(core.text, x, y);
   ctx.restore();
 }
 
@@ -1172,7 +1205,7 @@ async function processVideoMediaItemToBlob(
   wmOverlayCanvas.width = renderW;
   wmOverlayCanvas.height = renderH;
   const wmOverlayCtx = wmOverlayCanvas.getContext('2d')!;
-  await drawWatermarkOverlay(wmOverlayCtx, renderW, renderH, scaledCore, logo);
+  await drawWatermarkOverlay(wmOverlayCtx, renderW, renderH, scaledCore, logo, item);
 
   const canvas = document.createElement('canvas');
   canvas.width = renderW;
@@ -1427,7 +1460,7 @@ export async function processSingleMediaItemToBlob(
   const ctx = canvas.getContext('2d')!;
 
   await drawBaseMediaToCanvas(ctx, item, renderW, renderH);
-  await drawWatermarkOverlay(ctx, renderW, renderH, scaledCore, logo);
+  await drawWatermarkOverlay(ctx, renderW, renderH, scaledCore, logo, item);
 
   let mimeType = 'image/jpeg';
   if (settings.output.format === 'png') {
